@@ -10,7 +10,9 @@ AgiBot G2 + Ominipicker 轮式底盘双臂平台。当前仿真固定底盘停�
 
 LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告，并按需返回贴纸状态。已提供合法魔方状态时可以跳过贴纸读取。目标架构中，LLM 逐项调用抓取固定、整颗魔方重定向、指定面转动和放下技能，机器人每步返回执行状态与新观察。
 
-当前代码尚未将 RUA planner、RGB-D 解码和魔方状态解析接入 task runtime。实际抓取、重定向、单层转动和放置均未验证。
+`rua_runtime.py` 已提供确定性的 mock runtime coordinator，将 canonical decoder partial-facelet 观测累积、唯一五面补全、求解器 move queue 和受限 planner/单步 executor 串接起来。每个转面动作须收到匹配的执行回报和 post-turn RGB-D facelet 观测，观测中所有已知格都必须与预测状态一致后才推进队列。失败或证据不匹配时只开放安全重观测技能。相机采集、相机/world 到 canonical 的变换、GPT endpoint 和机器人控制器仍由外部适配层提供。
+
+该 runtime 目前只通过 scripted planner 和 mock executor 仿真测试。它不代表实际 RGB-D 采集、G2 关节运动、抓取、魔方重定向、分层面转或释放已连接或验证。
 
 ## 文档
 
@@ -20,11 +22,12 @@ LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告�
 
 ## 当前阶段
 
-- 完整项目测试在 Windows 与 WSL 均为 77 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- 完整项目测试在 Windows 与 WSL 均为 96 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- Runtime 集成测试覆盖跨观察累积、冲突后安全重观测、唯一五面补全、每个 face turn 后的图像状态核对、按序单步转动和已验证的 release/finish。测试使用 scripted planner 与 mock executor，不调用真实 GPT 或机器人。
 - `cube_facelets_vision.py` 从调用方同步的左、右腕部 RGB-D 视图（每次最多两路）解码方向规范化的部分 URFDLB facelets。面中心候选必须唯一、两两一致且位于 `cube_size / 6` 范围内；并列歧义返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
 - 在 WSL 固定 wrist-camera mounts 下，对 AgiBot G2 仿真模型的空中固定中心位置渲染全部 24 种离散朝向。10 个朝向输出可用 partial facelets，合并得到 53/54 格且无冲突。将唯一不完整的 L 面设为未知后，`infer_missing_face` 返回唯一状态并精确匹配 scramble；`solve_facelets` 得到 22 步并回放至 solved。此为离线仿真姿态扫描和后处理，不包含机器人运动、抓取或 runtime accumulation。
 - MuJoCo 4.1.0 G2 转换和 RGB-D 渲染已在 Windows 与 WSL 验证，结果来自仿真模型。WSL 中 stationary 与 seed 123 `motion_then_stop` 场景均报告 `stable_at_end: true`。
-- decoder 与 `rubik_partial.py` 尚未组成自动任务 runtime 流程。离线姿态扫描中曾手动把遮蔽后的 facelets 传给补全器，但没有 runtime accumulation。仿真魔方是单刚体，不能物理转动单独一层。没有验证实际抓取、相机标定或机器人运动。
+- decoder 的 canonical partial-facelet 输出和 `rubik_partial.py` 已接入 mock task runtime。离线姿态扫描仍是手动后处理，没有调用 runtime accumulation。仿真魔方是单刚体，不能物理转动单独一层。没有验证实际抓取、相机标定或机器人运动。
 
 ## 开发环境
 

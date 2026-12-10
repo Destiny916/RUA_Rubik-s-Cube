@@ -2,13 +2,13 @@
 
 **日期：** 2026-12-11
 
-**状态：** 实施中。合法状态校验、五面唯一补全、确定性解法回放、G2 MuJoCo 场景、RGB-D 贴纸簇跟踪和方向规范化的部分 facelet 解码已通过测试。Windows 与 WSL 完整测试均为 77 项通过。当前剩余工作集中在将读面结果接入任务 runtime、真实接触操作和硬件验证。
+**状态：** 实施中。合法状态校验、五面唯一补全、确定性解法回放、G2 MuJoCo 场景、RGB-D 贴纸簇跟踪、方向规范化 facelet 解码和 mock executor 单步任务协调已通过测试。当前剩余工作集中在真实 RUA/相机/机器人适配、接触操作和硬件验证。
 
 **目标：** 使用 AgiBot G2 + Ominipicker 轮式底盘双臂机器人，观察、求解并闭环拧好标准 3×3 魔方。仿真器按模型导入、传感器和技能接口验证结果选择。
 
 ## 结论
 
-GPT-6.2-sol planner 已实现受限的注册技能选择接口。当前视觉代码可跟踪可见贴纸簇的表面参考点，并从仿真同步 RGB-D 输出方向规范化的部分 facelets。规划器、感知和确定性魔方状态逻辑尚未由 RUA task runtime 串接成闭环。系统尚未发现 G2 兼容 VLA 检查点。
+GPT-6.2-sol planner 已实现受限的注册技能选择接口。`rua_runtime.py` 已用 mock executor 串接 canonical RGB-D partial-facelet 结果的跨观察累积、唯一五面补全、确定性求解和逐个技能后置条件检查。该协调器没有接入真实传感器或机器人控制器，亦非完整硬件闭环。系统尚未发现 G2 兼容 VLA 检查点。
 
 五面补全对有效、朝向已知的标准 3×3 状态可以用角块和棱块合法性约束确定。要将识别结果固定到统一的 U/R/F/D/L/B 方向，校验每种颜色九格、角/棱块方向和置换约束；状态多解、低置信或不合法时应重拍并读第六面。
 
@@ -54,7 +54,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 | 操作原语 | 已有语义 skill planner 和 G2 位置 IK 可达性初探 | grasp/release、support、rotate_face、regrasp、reorient 的实际执行和状态反馈；多物体抓持和双臂碰撞管理 |
 | 学习式技能 | 尚未在项目仓库、LLM_VLA 或 EVA-CLIENT checkout 中找到 G2 兼容 checkpoint | 搜索兼容策略权重并验证来源、许可、视觉/状态输入、夹爪输出、单技能时序和成功判据，或实现低速视觉伺服基线 |
 | LLM planner | 有自然语言任务计划和队列代码 | 将“求解魔方”改为高层阶段状态机；只准调用技能 catalog，不直接生成 joint targets。每次一步，成功回报后再发布下一技能 |
-| 执行监控 | 尚未有魔方状态和物理姿态协调 | 比较观测状态与预期状态。状态不一致、滑落、接触失败、相机遮挡或超时都 stop sequence 并重新观测 |
+| 执行监控 | mock runtime 已协调逻辑状态、solver move 与 facelet postcondition。尚无真实物理姿态反馈 | 接入实际视觉/关节状态，与预期状态比较。状态不一致、滑落、接触失败、相机遮挡或超时都暂停 sequence 并重新观测 |
 | 评测 | 尚无基准 | 感知和面 orientation accuracy、五面补全 exact rate、solver exact recovery、单 face turn success、regrasp recovery、全局解法成功率和每次 inference 时延 |
 
 ## 分阶段计划
@@ -77,7 +77,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 - `cube_vision.py` 已从仿真 RGB-D 帧检测彩色贴纸组件并跟踪世界系表面参考点。`cube_facelets_vision.py` 接收调用方同步的左、右腕部 RGB-D 视图，每次最多两路，并输出方向规范化的部分 URFDLB facelets。只有唯一且两两一致、中心位置在 `cube_size / 6` 范围内的面中心候选会被接受；并列歧义返回 `needs_reorient`。Decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`，测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
 - 对固定版本 G2 模型的探索性腕部相机渲染中，seed 1、3、41 得到有效 partial facelets，分别含 17、25、26 个已知格且对照真值无 oracle mismatch。seed 0、8 因中心共识有歧义而安全返回 `needs_reorient`。这些是仿真图像结果，不是实体腕部相机或机器人测试。
 - 完整 G2 stationary 场景在 WSL MuJoCo 4.1.0 EGL 渲染出 640×480 RGB/depth，并报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次观察后报告 `stable_at_end: true`。机器人关节在该运行器中保持初始姿态。
-- 完整项目测试在 Windows 和 WSL Ubuntu 24.04.5 / Python 3.12.3 均为 77 passed。两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- 完整项目测试在 Windows 和 WSL Ubuntu 24.04.5 / Python 3.12.3 均为 96 passed。两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
 - 将 G2 移动底盘停靠并固定在桌面工位，以隔离导航因素。预抓取位置 IK 在抽样工作区已验证，实际夹持、支撑、转面和补拍姿势还需解决夹爪底座碰撞再测试。只有未来改用 G1 双足对照时，才需要锁定下肢或评估稳定站姿。
 - 参考 `reBot_RS_Camera-Follow` 的 RGB-D 采样、目标三维滤波、相机运动补偿、视觉伺服和桌面保护结构。将手掌识别替换为魔方检测和位姿追踪，并新增独立的魔方静止许可。
 - 两种初始化模式均已验证贴纸簇视觉检测、RGB-D 表面点投影和运动中不误报稳定。当前 tracker 以线速度和 RGB 外观变化 proxy 开放/重置稳定窗口，不估计完整角速度或魔方四元数。RGB-D 相机运动补偿和相机丢帧处理仍需接入实测关节反馈验证。
@@ -89,12 +89,12 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 ### P2：视觉读取与五面补全
 
 - `cube_facelets_vision.py` 接收调用方同步的最多两路腕部 RGB-D 视图，解码方向规范化的可见部分 URFDLB facelets，并按唯一、两两一致且处于 `cube_size / 6` 内的中心候选判定可见面朝向。候选打平时返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
-- 对 AgiBot G2 仿真模型的腕部相机视角进行探索性检查时，seed 1、3、41 输出有效 partial facelets（17、25、26 个已知格），与场景真值对照未见 mismatch；seed 0、8 安全返回 `needs_reorient`。这些不代表真实相机泛化。decoder 与 `rubik_partial.py` 尚未组成自动任务 runtime 流程；另见下文离线 sweep 的手动组合验证。
+- 对 AgiBot G2 仿真模型的腕部相机视角进行探索性检查时，seed 1、3、41 输出有效 partial facelets（17、25、26 个已知格），与场景真值对照未见 mismatch；seed 0、8 安全返回 `needs_reorient`。这些不代表真实相机泛化。decoder 与 `rubik_partial.py` 的 canonical 结果已由 mock runtime 协调，但相机采集、重定位坐标变换、持久观测来源和硬件 executor 尚未接入；另见下文离线 sweep 的手动组合验证。
 - WSL 用固定腕部相机 mount 对 AgiBot G2 仿真模型在空中固定中心位置渲染 24 种离散朝向。10/24 产生 partial facelets，合并覆盖 53/54 格且重叠观测零分歧，内容为五个完整面及 L 面 8/9 格。离线将 L 面全部遮为未知后，`infer_missing_face` 返回唯一状态并精确匹配场景 scramble；`solve_facelets` 返回 22 步，回放至 solved。姿态扫描没有机器人运动或抓取，离线合并也未接入任务 runtime。
-- 后续需做实体/目标相机的颜色与外参标定、机械臂运动补偿、跨多次重定向的观测融合和运行时读面。当前 table-plane 输入只约束中心高度，少面时的完整几何中心解仍有限。
+- 后续需做实体/目标相机的颜色与外参标定、机械臂运动补偿、跨多次重定向的物理观测融合和硬件读面适配。当前 table-plane 输入只约束中心高度，少面时的完整几何中心解仍有限。
 - 对颜色空间做 camera white balance/lighting calibration，最终输出 `face_id`、orientation、九格颜色、每格置信和整面质量，并连接到 `rubik_partial.py`。
 - `rubik_partial.py` 已接受 canonical 54 格状态中恰好一个完整未知面，校验已知固定中心和剩余颜色数后枚举未知面其余八格，并由状态合法性检查筛选。仅唯一候选才返回 `unique`。测试覆盖六种缺面、三个合法打乱、多解和无解。
-- RGB-D 视觉解码目前输出方向规范化的可见 facelet cells 和含 `?` 的 partial facelets。`rubik_partial.py` 五面唯一补全尚未由任务 runtime 调用，低置信格的多帧证据融合与实际第六面补拍动作也尚未接入。
+- RGB-D 解码输出方向规范化的 partial facelets。`rua_runtime.py` 将 canonical 结果按格合并，只在五面完整且第六面完全未知时调用唯一补全；冲突或技能结果不符时进入受限重观测。相机运动补偿、细粒度格置信融合、重定位后的 canonical 坐标更新和实际补拍执行仍未接入。
 - 统一采用经过标定的正常照明。记录颜色校准参数、相机白平衡和桌面光照配置。低于置信阈值时停止 decode，调整观察姿态并重读，不编造格色。
 - 规范 U/R/F/D/L/B 面绕向和相邻格拓扑。将 5 面识别结果映射为 cubie partial assignment。用剩余中心颜色判定缺面色，再枚举 corner/edge cubie 完整候选并执行六色计数、角 twist sum、棱 flip sum、corner/edge permutation parity 检查。
 - 如果约束给出零解或多解，输出 `uncertain`，由 LLM 阶段调度器调用预定义的 `reorient_cube` 技能，让机械臂把魔方翻转到可见第六面。读取后按记录的姿态变换映射面方向，再调用 `restore_cube_pose` 将魔方送回约定工作位并确认没有滑动或转面漂移。
@@ -125,7 +125,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 - `rua_planner.py` 已提供 OpenAI-compatible GPT-6.2-sol planner 适配器，只能返回一个注册语义技能。调用方提供当前阶段允许技能集和结构化 observation。面转请求还会被校验为 solver 给出的精确下一步。
 - `rotate_face.quarter_turns` 与标准 URFDLB 记法一致，正数表示从目标面外侧观察的顺时针转动，带撇号的 solver move 为负数。执行器须结合魔方当前姿态将此语义映射到世界轴和手臂运动。
 - 当前尚未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。planner API 通过模拟客户端测试，真实 GPT-6.2-sol 服务调用尚未进行。
-- 仍需接入 RUA task adapter、图像引用和 `CubeTargetReport`、实际技能 executor、session/sequence 审计及每步技能结果回传。
+- `rua_runtime.py` 已通过 mock executor 验证单步技能、solver move guard、执行 postcondition 和转面后的 RGB-D 部分状态逐格核对。真实 RUA task adapter、图像引用和 `CubeTargetReport`、真实技能 executor、物理状态回读、timeout/idempotency 审计仍待接入。
 - 动作 vocab 是经注册的语义技能和参数，至少区分 `grasp_and_stabilize_cube`、`reorient_cube`、`rotate_face`、`regrasp`、`place_and_release_cube`。`reorient_cube` 用于改变整颗魔方朝向，`rotate_face` 用于改变魔方的层状态。GPT-6.2-sol 每次输出一个技能，执行器检查白名单、参数范围和前置条件。
 - 上层状态可含 `OBSERVE_SCENE`、`TRACK_CUBE`、`WAIT_FOR_STOP`、`TARGET_STABLE`、`CUBE_STATE_READY`、`SKILL_REQUESTED`、`VERIFY_RESULT`、`RECOVER`、`COMPLETE`。LLM 提议阶段转移，状态机和 validator 对阶段合法性做校验。
 - 每次技能成功后，重读腕部画面并更新 cube orientation/state。不一致时不向后继续；根据故障类别选择重抓、重读、plan suffix recompute 或人工查看。

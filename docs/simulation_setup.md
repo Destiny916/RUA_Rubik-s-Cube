@@ -73,11 +73,12 @@ New-Item -ItemType Directory -Force $build | Out-Null
 - 底盘固定。双臂使用 EVA-CLIENT 发布的初始关节姿态。只针对预抓取位置做过位置 IK 与碰撞抽样检查，当前默认魔方范围限制为 x=0.76–0.87 m、y=−0.10–0.10 m。该抽样没有验证手指接触与抓持，侧向接触位存在夹爪基座穿透，因此不能据此声称可夹持。当前场景运行器在每个物理步将机器人关节保持在初始姿态，魔方目标运动由可复现的有界轨迹生成，随后由 MuJoCo 接触和桌面摩擦完成静止阶段。
 - 在 G2 初始姿态下根据魔方工位中心配置腕部相机外参初值，渲染 640×480 RGB 和 depth。场景运行器输出目标物体模拟位姿和用于回放对照的真值静止判定。
 - `cube_vision.py` 已从腕部 RGB 与 depth frame 分割红、黄、绿、蓝、橙和白贴纸组件，按像素位置与深度一致性聚类并投影可见贴纸簇追踪点到世界系。`StableCubeTracker` 连续检查平移速度与 RGB 贴纸外观变化，低置信时不开放静止许可。测试在 MuJoCo 渲染的静止和运动后停止 RGB-D 帧上完成，动态阶段未误报 stable。
-- `cube_facelets_vision.py` 接收调用方同步的左、右腕部 RGB-D 视图，每次最多两路，拟合可见贴纸面、3×3 grid 和中心色 face ID，并输出方向规范化的部分 URFDLB facelets。只接受唯一且两两一致、在 `cube_size / 6` 范围内的面中心候选。并列候选返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。decoder 尚未作为自动流程接入 `rubik_partial.py` 或 RUA task runtime。
+- `cube_facelets_vision.py` 接收调用方同步的左、右腕部 RGB-D 视图，每次最多两路，拟合可见贴纸面、3×3 grid 和中心色 face ID，并输出方向规范化的部分 URFDLB facelets。只接受唯一且两两一致、在 `cube_size / 6` 范围内的面中心候选。并列候选返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。canonical decoder result 的 mock runtime 接入见下一条。
+- `rua_runtime.py` 提供单步 mock runtime。它累积 canonical decoder partial results，拒绝冲突，只有五面完整且第六面全未知时执行唯一补全，并以确定性 solver queue 调度一项 face turn。每个 turn 必须有 `move_applied`、精确 move 和 post-turn partial-facelet observation，且所有可见 facelet 与预测状态一致，并观察到至少一个预测颜色会变化的位置后才推进。缺少、歧义、没有变化位置证据或颜色不符时只开放 `stop_and_reobserve`，成功重观测清除旧 queue 并接受新观测。脚本化 planner/executor 测试覆盖视觉部分结果合并、reorient、逐 turn 状态核对、求解、release 和 finish。runtime 输入要求已经是 canonical URFDLB，测试不连接实时 GPT、RGB-D 相机或机器人控制器。
 - 在对固定版 G2 模型的探索性腕部相机渲染中，seed 1、3、41 输出有效 partial facelets，分别含 17、25、26 个已知格且与场景真值无 oracle mismatch；seed 0、8 因面中心共识不明确而返回 `needs_reorient`。渲染来自仿真模型，不是实体机器人腕部相机。
 - WSL 使用固定 wrist-camera mounts，在空中固定中心位置渲染 AgiBot G2 仿真模型的全部 24 种离散朝向。10 个朝向解出 partial facelets，离线并集为 53/54 格且没有观测分歧，包含五个完整面和 L 面的 8/9 格。将整个 L 面遮为未知后调用 `infer_missing_face`，得到唯一状态并精确匹配场景 scramble。`solve_facelets` 返回 22 步，回放结果为 solved。这是离线姿态扫描与后处理，未执行机器人运动、抓取或 runtime accumulation。
 - WSL MuJoCo 4.1.0 EGL G2 转换 smoke 加载 59 bodies、46 joints、32 actuators 和 86 个 G2 geometries，并能渲染左右腕部 RGB-D。完整 G2 stationary scene 渲染 640×480 RGB/depth 且报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次 observation 后报告 `stable_at_end: true`。运行器保持机器人关节在初始姿态。
-- 完整项目测试在 Windows 和 WSL 分别为 `77 passed`。两端各报告两条既有 `urdf2mjcf` Pydantic deprecation warnings。对应 decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`。
+- 完整项目测试在 Windows 和 WSL 分别为 `96 passed`。两端各报告两条既有 `urdf2mjcf` Pydantic deprecation warnings。对应 decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`。
 
 ## 物理和感知限制
 
@@ -85,6 +86,6 @@ New-Item -ItemType Directory -Force $build | Out-Null
 
 自定义闭环和 mimic equality 已写进转换结果，但尚未做夹爪开合误差、接触力、滑移、抓取保持、双臂碰撞或 90 度层转的动力学测试。RGB-D 相机外参以 G2 初始姿态和假设工位中心自动瞄准，仍须用腕部 RGB 相机实际标定值替换和复核。
 
-场景运动轨迹由场景控制器驱动，机械臂关节保持初始姿态。视觉 tracker 输出可见贴纸簇参考点，它不等于魔方几何中心。静止许可检查该点速度和 RGB 外观变化，外观变化只是朝向运动 proxy，不是角速度估计。facelet decoder 已在当前模拟渲染器上验证部分 facelet 输出，但真实相机颜色/外参泛化、手臂运动补偿、跨多次重定向融合和运行时读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。魔方当前作为单刚体，不能通过接触物理模型执行 `rotate_face`。
+场景运动轨迹由场景控制器驱动，机械臂关节保持初始姿态。视觉 tracker 输出可见贴纸簇参考点，它不等于魔方几何中心。静止许可检查该点速度和 RGB 外观变化，外观变化只是朝向运动 proxy，不是角速度估计。facelet decoder 和 mock runtime 已在模拟数据上验证部分 facelet 输出、合并与逐步逻辑状态核对，但真实相机颜色/外参泛化、手臂运动补偿、物理重定向后的观测融合和实体 runtime 相机读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。魔方当前作为单刚体，不能通过接触物理模型执行 `rotate_face`。
 
-`rubik_partial.py` 的五面唯一补全算法已实现，并在离线姿态 sweep 中手动用于补全遮蔽后的 facelets，但它尚未和视觉解析器组成自动任务 runtime。RUA task runtime、观测融合、第六面补读执行和技能 executor 尚未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点，现有侧向接触姿态有约 18–24 mm 夹爪基座穿透，没有验证真实接触、夹持或滑移。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。
+`rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点，现有侧向接触姿态有约 18–24 mm 夹爪基座穿透，没有验证真实接触、夹持或滑移。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。
