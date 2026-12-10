@@ -304,6 +304,21 @@ def test_multiview_decoder_rejects_chained_center_neighborhoods(monkeypatch):
     assert result.reason == "cube_orientation_ambiguous"
 
 
+def test_multiview_decoder_requests_reorientation_for_duplicate_face_ids(monkeypatch):
+    center = (0, 0, 0)
+    groups = [
+        _plane_group("U", (0, 0, 1), center),
+        _plane_group("L", (0, -1, 0), center),
+        _plane_group("L", (0, -1, 0), center),
+    ]
+
+    _, result = _decode_plane_groups(monkeypatch, groups)
+
+    assert result.status == "needs_reorient"
+    assert result.partial_facelets is None
+    assert result.reason == "cube_orientation_ambiguous"
+
+
 def test_fit_face_grid_keeps_five_valid_sticker_hits_usable():
     decoder = RGBDFaceletDecoder()
     normal = np.asarray((0, 0, 1), dtype=np.float64)

@@ -232,6 +232,8 @@ class RGBDFaceletDecoder:
         for cluster_size in range(len(groups), 1, -1):
             consistent_clusters = []
             for indices in combinations(range(len(groups)), cluster_size):
+                if len({groups[index].face_id for index in indices}) != cluster_size:
+                    continue
                 if all(
                     np.linalg.norm(
                         groups[first].cube_center_world - groups[second].cube_center_world
