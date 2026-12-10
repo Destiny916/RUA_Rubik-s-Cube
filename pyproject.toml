@@ -9,12 +9,12 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["rubik_state", "rubik_solver_adapter", "rua_planner"]
+py-modules = ["rubik_state", "rubik_solver_adapter", "rubik_partial", "rua_planner", "cube_vision"]
 packages = ["scripts"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
-simulation = ["mujoco==4.1.0", "urdf2mjcf==0.2.39", "Pillow>=10"]
+simulation = ["mujoco==4.1.0", "urdf2mjcf==0.2.39", "Pillow>=10", "opencv-python-headless>=4.10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

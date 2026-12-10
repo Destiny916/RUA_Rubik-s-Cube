@@ -3,8 +3,10 @@ import json
 import mujoco
 import numpy as np
 import pytest
+from PIL import Image
 
-from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS
+from cube_vision import RGBDCubeDetector, StableCubeTracker
+from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
 from scripts.create_mujoco_scene import create_scene
 from scripts.run_mujoco_scenario import run_scenario
 
@@ -136,3 +138,71 @@ def test_scenario_reaches_stability_with_rgbd_frames(tmp_path, mode, move_durati
     assert report["image_shapes"]["wrist_right_rgbd"]["depth"] == [480, 640]
     assert list(output.glob("wrist_left_rgbd_*.png"))
     assert list(output.glob("wrist_right_rgbd_*_depth.npy"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "move_duration"),
+    (("stationary_random", 0.0), ("motion_then_stop", 0.6)),
+)
+def test_detector_finds_cube_in_rendered_mujoco_rgbd_stream(tmp_path, mode, move_duration):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    _aim_cameras_at_target(robot, (0.9, 0.0, 0.78))
+    scene = tmp_path / "scene.xml"
+    create_scene(
+        robot,
+        scene,
+        mode=mode,
+        seed=41,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=(0.76, 1.05, -0.18, 0.18),
+    )
+    output = tmp_path / "rendered_observations"
+    run_scenario(
+        scene,
+        output_dir=output,
+        move_duration=move_duration,
+        settle_duration=1.2,
+        observation_hz=5.0,
+    )
+
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    _set_initial_joint_positions(model, data)
+    mujoco.mj_forward(model, data)
+    camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "wrist_left_rgbd")
+    detector = RGBDCubeDetector()
+    tracker = StableCubeTracker(stable_window_s=0.8, minimum_frames=5)
+
+    reports = []
+    detections = []
+    frames = sorted(output.glob("wrist_left_rgbd_*.png"))
+    for path in frames:
+        timestamp = float(path.stem.rsplit("_", 1)[1])
+        rgb = np.asarray(Image.open(path))
+        depth = np.load(path.with_name(path.stem + "_depth.npy"))
+        detection = detector.detect(
+            rgb,
+            depth,
+            fovy_rad=np.deg2rad(model.cam_fovy[camera_id]),
+            camera_position_world=tuple(data.cam_xpos[camera_id]),
+            camera_rotation_world=data.cam_xmat[camera_id].reshape(3, 3),
+        )
+        assert detection is not None
+        assert detection.confidence > 0.1
+        detections.append((timestamp, detection.pixel_center, detection.depth_m, detection.confidence))
+        reports.append(tracker.update(timestamp, detection))
+
+    assert reports[-1].status == "stable", (
+        [
+            (report.status, report.linear_speed_m_s, report.appearance_change, report.stable_duration_s)
+            for report in reports
+        ],
+        detections,
+    )
+    if mode == "motion_then_stop":
+        assert not any(
+            report.status == "stable" and detection[0] <= move_duration
+            for report, detection in zip(reports, detections, strict=True)
+        )
+    assert reports[-1].track_point_world_m is not None

@@ -48,8 +48,8 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 | 机器人模型 | 公开 G1、G2、dual_yam URDF 候选 | 末端可达性、工位布局、手指接触面、夹持力、URDF mesh 闭合、固定底座/稳定站姿和碰撞性能 |
 | 相机 | G2 有实机 RGB key，Franka xacro 有 D405 mount/sensor 参考 | 两侧腕部 transform、optical frame、分辨率/FOV、depth range/噪声、渲染插件、图像标定、模拟/策略输入分辨率匹配 |
 | 魔方资产 | 尚无 3×3 CAD/物理模型 | 九个中心/角/棱面贴纸颜色；分层旋转 joint/关节；惯性、摩擦、面片间隙、旋转限位和真实接触效果 |
-| 视觉状态 | 尚无项目内图像感知 | 六面 grid/corner/edge cell segmentation、颜色标定、置信区间、遮挡检测、面 ID/方向跟踪和 reobserve |
-| 五面补全 | 有算法描述但未实现 | 转成 corner/edge cubie state，枚举未知第六面，检查颜色数、角扭转总和、棱翻转总和、角棱置换奇偶和唯一解 |
+| 视觉状态 | `cube_vision.py` 已在 MuJoCo wrist RGB-D 图像检测贴纸颜色簇并跟踪表面参考点 | 九格 facelet/中心色映射、完整 cube pose/角速度、颜色阈值标定、置信度和遮挡处理仍待实现 |
+| 五面补全 | `rubik_partial.py` 已对 canonical 54-facelet 状态实现候选枚举和完整合法性验证 | 接入图像面向规范化后的五面颜色，验证实际观测噪声、遮挡和多解时的补读流程 |
 | 解法生成 | 已接入 `rubik-solver-py` 并加入逐解法回放校验 | 扩充面转坐标、合法 scramble 和状态边界测试 |
 | 操作原语 | 当前 Panda tokens 与魔方无关 | grasp/release、support、rotate_face、regrasp、reorient 等有状态技能；多物体抓持和双臂碰撞管理 |
 | 学习式技能 | 尚未在项目仓库、LLM_VLA 或 EVA-CLIENT checkout 中找到目标 checkpoint | 搜索兼容 G2 的训练策略、来源与许可，核对视觉/状态输入、夹爪输出、单技能时序和成功/失败结果 |
@@ -73,8 +73,10 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 - `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、86 个机器人 geoms 和 18 个 equality constraints。转换脚本保留 mimic/loop 约束并移除 mimic 独立 actuator。转换器仍丢弃非对角惯性项，因此当前结果仅用于模型加载、运动学、渲染和桌面场景开发。开始接触/夹持测试前需处理并验证惯性近似。
 - `convert_g2_to_mjcf.py` 已在左右腕 link 添加 RGB-D 相机，固定姿态 smoke test 及场景运行器均能输出 640×480 RGB 与深度帧。相机目前依据初始姿态瞄准桌面工位中心，外参是假设值，需用实测安装位姿和图像检查校准。
 - 通过双臂工作空间和碰撞测试确定桌面抓取位、支撑位、拨转位及正常夹取复位位，验证目标方位的标准 90 度转面可达性。
-- `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景，并以固定 seed 执行 `stationary_random` 和 `motion_then_stop` 两种运动模式。当前静止许可使用 MuJoCo 物体位姿真值，不是视觉检测器输出。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
-- 固定场景、合法 scramble、两种初始化模式及 RGB-D smoke test 的 Windows 项目测试为 23 项通过。
+- `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景，并以固定 seed 执行 `stationary_random` 和 `motion_then_stop` 两种运动模式。场景生成使用真值轨迹驱动目标移动。针对腕部 RGB-D 渲染，`cube_vision.py` 已有颜色组件检测和 `StableCubeTracker`，运动模式测试确认移动窗口内不会误报 stable。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
+- `cube_vision.py` 已从仿真 RGB-D 帧分割彩色贴纸组件，按像素距离和深度一致性聚类，再将可见贴纸簇追踪点投影到世界系。`StableCubeTracker` 要求该点持续低速且归一化 RGB 外观变化低于阈值。检测器已在 MuJoCo wrist frame 上端到端测试。
+- 视觉追踪点是可见贴纸簇的表面参考点，不是精确魔方几何中心。颜色解码尚未把 9 个贴纸映射到 URFDLB facelets，外观变化是朝向运动 proxy，不是角速度测量。
+- 固定场景、合法 scramble、两种初始化模式及 RGB-D 视觉跟踪的 Windows 项目测试为 28 项通过。
 - 将 G2 移动底盘停靠并固定在桌面工位，以隔离导航因素。测试双臂能否到达魔方夹持、转面和补拍姿势。只有未来改用 G1 双足对照时，才需要锁定下肢或评估稳定站姿。
 - 参考 `reBot_RS_Camera-Follow` 的 RGB-D 采样、目标三维滤波、相机运动补偿、视觉伺服和桌面保护结构。将手掌识别替换为魔方检测和位姿追踪，并新增独立的魔方静止许可。
 - 对两种魔方初始化模式验证目标跟踪。仅当目标置信度足够且新图像帧内的位置、平移速度和角速度持续满足配置阈值时开放抓取。相机丢帧或目标重新运动时清空稳定计数。
@@ -86,6 +88,8 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 ### P2：视觉读取与五面补全
 
 - 从相机固定方向读面 patch 和 grid cells。对颜色空间做 camera white balance/lighting calibration，输出 `face_id`、orientation、九格颜色、每格置信和整面质量。
+- `rubik_partial.py` 已接受 canonical 54 格状态中恰好一个完整未知面，校验已知固定中心和剩余颜色数后枚举未知面其余八格，并由状态合法性检查筛选。仅唯一候选才返回 `unique`。测试覆盖六种缺面、三个合法打乱、多解和无解。
+- RGB-D detector 目前只跟踪可见贴纸簇和稳定性，尚未把九格识别结果转换到 canonical facelet orientation。五面补全已通过结构化状态输入测试，尚未连接相机读面结果。
 - 统一采用经过标定的正常照明。记录颜色校准参数、相机白平衡和桌面光照配置。低于置信阈值时停止 decode，调整观察姿态并重读，不编造格色。
 - 规范 U/R/F/D/L/B 面绕向和相邻格拓扑。将 5 面识别结果映射为 cubie partial assignment。用剩余中心颜色判定缺面色，再枚举 corner/edge cubie 完整候选并执行六色计数、角 twist sum、棱 flip sum、corner/edge permutation parity 检查。
 - 如果约束给出零解或多解，输出 `uncertain`，由 LLM 阶段调度器调用预定义的 `reorient_cube` 技能，让机械臂把魔方翻转到可见第六面。读取后按记录的姿态变换映射面方向，再调用 `restore_cube_pose` 将魔方送回约定工作位并确认没有滑动或转面漂移。

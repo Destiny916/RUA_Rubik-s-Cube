@@ -51,8 +51,9 @@ New-Item -ItemType Directory -Force $build | Out-Null
 - MuJoCo 模型可加载 58 个上游 URDF link，并输出 59 bodies、46 joints、32 个剩余 actuator 和 86 个 G2 自身几何体。场景另外添加桌面、魔方核心及 54 个贴纸。
 - 转换脚本把 `package://g2_description/meshes/...` 安全解析到上游 `meshes/` 目录，将空 material name 规范化，使用上游 14 个 mimic 比例创建 joint equality，使用 4 个自定义闭环关节创建 connect equality，并移除 mimic joints 上的独立 actuator。
 - 底盘固定。机械臂使用 EVA-CLIENT 发布的初始关节姿态。当前场景运行器在每个物理步将机器人关节保持在该姿态，魔方目标运动由可复现的有界轨迹生成，随后由 MuJoCo 接触和桌面摩擦完成静止阶段。
-- 在 G2 初始姿态下根据魔方工位中心配置腕部相机外参初值，渲染 640×480 RGB 和 depth。场景运行器输出目标物体模拟位姿和由位姿序列计算的静止许可。
-- 已在项目测试中验证 deterministic scene build、MuJoCo load、合法状态、54 个贴纸、每面的贴纸法向、尺寸和 URFDLB 角块相邻关系，以及固定场景的静止判定。Windows 上当前完整项目测试为 23 passed。
+- 在 G2 初始姿态下根据魔方工位中心配置腕部相机外参初值，渲染 640×480 RGB 和 depth。场景运行器输出目标物体模拟位姿和用于回放对照的真值静止判定。
+- `cube_vision.py` 已从腕部 RGB 与 depth frame 分割红、黄、绿、蓝、橙和白贴纸组件，按像素位置与深度一致性聚类并投影可见贴纸簇追踪点到世界系。`StableCubeTracker` 连续检查平移速度与 RGB 贴纸外观变化，低置信时不开放静止许可。测试在 MuJoCo 渲染的静止和运动后停止 RGB-D 帧上完成，动态阶段未误报 stable。
+- 已在项目测试中验证 deterministic scene build、MuJoCo load、合法状态、54 个贴纸、每面的贴纸法向和尺寸、URFDLB 角块相邻关系、五面补全六种缺面/三组 scramble，以及 RGB-D 检测和视觉稳定判定。Windows 上当前完整项目测试为 52 passed。
 
 ## 物理和感知限制
 
@@ -60,6 +61,6 @@ New-Item -ItemType Directory -Force $build | Out-Null
 
 自定义闭环和 mimic equality 已写进转换结果，但尚未做夹爪开合误差、接触力、滑移、抓取保持、双臂碰撞或 90 度层转的动力学测试。RGB-D 相机外参以 G2 初始姿态和假设工位中心自动瞄准，仍须用腕部 RGB 相机实际标定值替换和复核。
 
-当前物体运动由仿真轨迹真值驱动，静止许可也基于 MuJoCo 物体位姿真值计算。RGB 图像尚未连接魔方检测和视觉位姿估计器。贴纸是用于视觉读面的外观几何，魔方当前作为单个刚体，不能通过接触物理模型执行 `rotate_face`。
+场景运动轨迹仍由仿真控制器驱动。视觉检测从图像和深度输出可见贴纸簇的追踪点，但该点不等于魔方几何中心。静止许可检查世界系追踪点速度和颜色外观变化，外观变化只是朝向运动 proxy，不是角速度估计。贴纸颜色尚未解码为 facelet grid，完整魔方四元数也未估计。魔方当前作为单个刚体，不能通过接触物理模型执行 `rotate_face`。
 
-尚无在本机仓库中发现的 G2 抓取/拧面策略 checkpoint。`rua_planner.py` 已有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试。该主机尚未配置 `LLM_BASE_URL` 与 `LLM_API_KEY`，因此真实模型服务调用尚未验证。RUA skill executor、基于腕部图像的魔方读取、第六面补读、实际抓取、重定向、转面和放置闭环仍待实现。
+`rubik_partial.py` 的五面唯一补全算法已实现，但它尚未接收视觉解析器输出。尚无在本机仓库中发现的 G2 抓取/拧面策略 checkpoint。`rua_planner.py` 已有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试。该主机尚未配置 `LLM_BASE_URL` 与 `LLM_API_KEY`，因此真实模型服务调用尚未验证。RUA skill executor、九格贴纸颜色解码、第六面补读执行、完整 orientation/角速度估计、实际抓取、重定向、转面和放置闭环仍待实现。
