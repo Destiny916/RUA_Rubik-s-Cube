@@ -319,7 +319,7 @@ class RGBDFaceletDecoder:
             count, labels, stats, centers = cv2.connectedComponentsWithStats(eroded, 8)
             for label in range(1, count):
                 x, y, width, height, area = (int(value) for value in stats[label])
-                if not 5 <= area <= 180 or not 0.5 <= width / max(height, 1) <= 2.0:
+                if area < 5 or not 0.5 <= width / max(height, 1) <= 2.0:
                     continue
                 ys, xs = np.where(labels == label)
                 depths = depth_m[ys, xs]
@@ -327,6 +327,11 @@ class RGBDFaceletDecoder:
                 if np.count_nonzero(valid) < 6:
                     continue
                 xs, ys, depths = xs[valid], ys[valid], depths[valid]
+                median_depth = float(np.median(depths))
+                expected_sticker_width_px = focal * (self.cube_size_m / 3) / median_depth
+                maximum_area = int(np.ceil(expected_sticker_width_px**2 * 1.5))
+                if area > maximum_area:
+                    continue
                 x_camera = (xs - rgb.shape[1] / 2) * depths / focal
                 y_camera = (rgb.shape[0] / 2 - ys) * depths / focal
                 points_camera = np.column_stack((x_camera, y_camera, -depths))

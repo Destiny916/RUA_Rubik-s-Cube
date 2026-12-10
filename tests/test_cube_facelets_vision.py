@@ -103,6 +103,32 @@ def test_multiview_decoder_normalizes_visible_faces_for_seeded_yaws(tmp_path, se
     renderer.close()
 
 
+def test_multiview_decoder_handles_higher_resolution_rgbd_components(tmp_path):
+    robot = tmp_path / "camera_rig.xml"
+    _create_camera_rig(robot)
+    scene = tmp_path / "cube_scene.xml"
+    oracle = create_scene(
+        robot,
+        scene,
+        mode="stationary_random",
+        seed=3,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=(0.87, 0.87, 0.0, 0.0),
+    )
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    model.vis.global_.offwidth = 1920
+    model.vis.global_.offheight = 1440
+    renderer = mujoco.Renderer(model, height=1440, width=1920)
+    observations = _render_stereo(model, data, renderer)
+
+    result = RGBDFaceletDecoder().decode_multiview(observations)
+
+    _assert_visible_facelets_match_oracle(result, oracle["facelets_urfdlb"])
+    renderer.close()
+
+
 def test_motion_then_stop_render_decodes_only_the_stationary_final_observation(tmp_path):
     robot = tmp_path / "camera_rig.xml"
     _create_camera_rig(robot)
