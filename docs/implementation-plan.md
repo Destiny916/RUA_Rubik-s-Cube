@@ -2,19 +2,19 @@
 
 **日期：** 2026-12-11
 
-**状态：** 实施中。合法状态校验、可复现打乱、确定性解法回放、G2 MuJoCo 转换和桌面 RGB-D 场景已经进入代码并通过 smoke tests。当前仍在验证魔方感知、动态跟踪与双臂接触技能接口。
+**状态：** 实施中。合法状态校验、五面唯一补全、确定性解法回放、G2 MuJoCo 场景、RGB-D 贴纸簇跟踪和方向规范化的部分 facelet 解码已通过测试。Windows 与 WSL 完整测试均为 77 项通过。当前剩余工作集中在将读面结果接入任务 runtime、真实接触操作和硬件验证。
 
 **目标：** 使用 AgiBot G2 + Ominipicker 轮式底盘双臂机器人，观察、求解并闭环拧好标准 3×3 魔方。仿真器按模型导入、传感器和技能接口验证结果选择。
 
 ## 结论
 
-GPT-6.2-sol 负责任务分段与逐个选择已注册技能。视觉模块输出魔方贴纸、位姿和跟踪稳定度。确定性状态解析器验证魔方，双臂控制器依据腕部视觉闭环抓取和转面。系统不依赖 VLA 检查点。
+GPT-6.2-sol planner 已实现受限的注册技能选择接口。当前视觉代码可跟踪可见贴纸簇的表面参考点，并从仿真同步 RGB-D 输出方向规范化的部分 facelets。规划器、感知和确定性魔方状态逻辑尚未由 RUA task runtime 串接成闭环。系统尚未发现 G2 兼容 VLA 检查点。
 
 五面补全对有效、朝向已知的标准 3×3 状态可以用角块和棱块合法性约束确定。要将识别结果固定到统一的 U/R/F/D/L/B 方向，校验每种颜色九格、角/棱块方向和置换约束；状态多解、低置信或不合法时应重拍并读第六面。
 
 `LLM_VLA` 可参考 LLM 将任务拆分为技能并应用对话状态的规划结构。其 Franka 关节动作合同不用于 G2。魔方项目定义独立的 G2 技能清单和视觉反馈后端。
 
-实施平台固定为轮式底盘双臂机器人 AgiBot G2 + Ominipicker。EVA-CLIENT adapter 有左右腕 RGB observation。第一阶段固定底盘验证桌面抓取、重定向和转面。MuJoCo 4.1 已能加载清理过的转换结果，作为当前仿真候选。若闭环夹爪或传感器验证失败，再评估兼容性更好的模型与仿真器。只有确实需要双足外观或行走时再增加 G1 的平衡和运动工作。
+实施平台固定为轮式底盘双臂机器人 AgiBot G2 + Ominipicker。MuJoCo 4.1.0 可加载保留完整 URDF 惯性的模型并输出左右腕 RGB-D。Windows 与 WSL Ubuntu 24.04.5 均已通过 G2 转换/渲染 smoke test。位置 IK 仅做过预抓取抽样，侧向接触处仍有夹爪基座碰撞穿透，抓持和面转尚未验证。只有确实需要双足外观或行走时再增加 G1 的平衡和运动工作。
 
 场景统一为 G2 停靠在桌前，魔方位于桌面可达区域。测试“随机位置放置后静止”和“随机运动一段时间后停止”两种模式。两种模式都先通过视觉跟踪确认目标位姿，动态模式还要等待平移与朝向同时稳定。逻辑魔方状态可由任务输入直接提供，也可由机器人按需读取。详细的 LLM/RUA 往返、目标报告和技能接口见[工作流架构](workflow_architecture.md)。
 
@@ -22,7 +22,7 @@ GPT-6.2-sol 负责任务分段与逐个选择已注册技能。视觉模块输�
 
 | 候选 | 已核实结构 | 传感器实况 | 用途与缺口 |
 | --- | --- | --- | --- |
-| **[AgiBot G2 Ominipicker URDF](https://github.com/Noietch/EVA-CLIENT/blob/3dd210a0be767257a2bf5f7c2ba32e7d3d226c23/src/robots/zoo/agibot_g2/assets/g2_description/urdf/G2_rokae_ominipicker.urdf)** | 轮式底盘、人形上身，双 RoKAE 7DoF 臂、Ominipicker 夹爪、左右腕 camera 固定 link | URDF 无 sensor/plugin。EVA 实机 adapter 有左右腕 RGB stream；项目转换脚本已添加双腕仿真 RGB/RGB-D 相机 | **当前实施平台。** 上游 URDF 与网格已固定到指定 commit；仿真相机外参仍需实际标定，夹爪和接触物理仍未验证 |
+| **[AgiBot G2 Ominipicker URDF](https://github.com/Noietch/EVA-CLIENT/blob/3dd210a0be767257a2bf5f7c2ba32e7d3d226c23/src/robots/zoo/agibot_g2/assets/g2_description/urdf/G2_rokae_ominipicker.urdf)** | 轮式底盘、人形上身，双 RoKAE 7DoF 臂、Ominipicker 夹爪、左右腕 camera 固定 link | URDF 无 sensor/plugin。EVA 实机 adapter 有左右腕 RGB stream；项目转换脚本已添加双腕仿真 RGB/RGB-D 相机 | **当前实施平台。** 上游 URDF 与网格已固定到指定 commit；仿真 RGB-D 贴纸跟踪已测试，相机外参仍需标定，夹爪接触仍未验证 |
 | 通用移动底盘 + 双臂夹爪 | 按场景选轮式底盘和两支机械臂 | 可配置模拟器 RGB/RGB-D 和 camera topics | 灵活、不依赖厂商人形形态，但需自己拼接 URDF、底盘稳定性、相机和运动接口 |
 | [Unitree G1 DEX1-1 官方 URDF](https://github.com/unitreerobotics/unitree_ros/blob/master/robots/g1_description/g1_29dof_mode_15_with_dex1_1.urdf) | 29 DoF 双足人形，双臂，DEX1-1 双指手。XML 可解析，42 links、41 joints | 没有相机 link/sensor | 可选双足对照。需要增加腕相机，锁定站姿并验证平衡/接触。用户目前并不要求双足 |
 | [EVA-CLIENT dual YAM](https://github.com/Noietch/EVA-CLIENT/blob/main/src/robots/zoo/dual_yam/assets/yam.urdf) | 双臂和双指夹爪、腕 camera 壳体 | 只有 `wrist_camera` visual mesh，未见 sensor、话题或 camera plugin | 适合在现有 dual_yam sim evaluation 路线上试转面原语。不能只靠现有 URDF 做视觉闭环 |
@@ -35,10 +35,10 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 
 **建议的选型路径**
 
-1. 优先验证 G2 Ominipicker URDF、左右腕 RGB adapter 和策略输入能否对接。若成立，先固定底盘做桌面魔方操作，不接导航/移动任务。
+1. G2 Ominipicker 已作为实现平台，固定底盘做桌面魔方操作，不接导航/移动任务。位置 IK 探测的预抓取工作区限制在魔方中心 x=0.76–0.87 m、z=0.78–0.82 m。侧向实际接触姿态出现夹爪碰撞穿透，需先修正后再测抓取。
 2. 若 G2 仿真 sensor 或策略资产不足，比较通用移动底盘 + 双臂夹爪与 `dual_yam` 操作基线。
 3. 只有未来需要双足展示或行走能力时，再引入 Unitree G1 + DEX1-1，并增加站立控制和平衡评测。
-4. MuJoCo 4.1 是当前仿真候选。Windows 上已有可运行的 Python wheel 与 GPU，首轮导入 smoke test 在 Windows 执行。WSL Ubuntu 24.04 保留为 Linux/ROS 2 适配环境。
+4. MuJoCo 4.1.0 已在 Windows 与 WSL Ubuntu 24.04.5 的 Python 3.12 环境通过模型转换和 RGB-D 渲染 smoke test。WSL 配置也可用于后续 Linux/ROS 2 适配。
 
 ## 当前缺项
 
@@ -47,12 +47,12 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 | RUA | 论文笔记给出了 LLM/规划器调用冻结策略的先例 | 定位用户具体 RUA 源码/接口，锁定 Git commit、动作 skill schema、observe/act 频率、失败信号和终止约定 |
 | 机器人模型 | 公开 G1、G2、dual_yam URDF 候选 | 末端可达性、工位布局、手指接触面、夹持力、URDF mesh 闭合、固定底座/稳定站姿和碰撞性能 |
 | 相机 | G2 有实机 RGB key，Franka xacro 有 D405 mount/sensor 参考 | 两侧腕部 transform、optical frame、分辨率/FOV、depth range/噪声、渲染插件、图像标定、模拟/策略输入分辨率匹配 |
-| 魔方资产 | 尚无 3×3 CAD/物理模型 | 九个中心/角/棱面贴纸颜色；分层旋转 joint/关节；惯性、摩擦、面片间隙、旋转限位和真实接触效果 |
-| 视觉状态 | `cube_vision.py` 已在 MuJoCo wrist RGB-D 图像检测贴纸颜色簇并跟踪表面参考点 | 九格 facelet/中心色映射、完整 cube pose/角速度、颜色阈值标定、置信度和遮挡处理仍待实现 |
-| 五面补全 | `rubik_partial.py` 已对 canonical 54-facelet 状态实现候选枚举和完整合法性验证 | 接入图像面向规范化后的五面颜色，验证实际观测噪声、遮挡和多解时的补读流程 |
+| 魔方资产 | 场景已含六面 54 个贴纸的单刚体魔方 | 分层旋转 joint/关节、层间摩擦与间隙、旋转限位和双臂接触模型 |
+| 视觉状态 | `cube_vision.py` 目标跟踪与 `cube_facelets_vision.py` 可见面 RGB-D 分割、中心色 face ID、3×3 grid 和 canonical orientation 已在渲染帧测试 | 实际照明色标定、关节驱动相机运动补偿、多帧位姿融合、六面观测和相机标定 |
+| 五面补全 | `rubik_partial.py` 已实现 canonical 54-facelet 候选枚举、完整合法性验证和唯一解判定 | 接入方向规范化的图像五面结果，验证低置信、误识别和补读第六面的流程 |
 | 解法生成 | 已接入 `rubik-solver-py` 并加入逐解法回放校验 | 扩充面转坐标、合法 scramble 和状态边界测试 |
-| 操作原语 | 当前 Panda tokens 与魔方无关 | grasp/release、support、rotate_face、regrasp、reorient 等有状态技能；多物体抓持和双臂碰撞管理 |
-| 学习式技能 | 尚未在项目仓库、LLM_VLA 或 EVA-CLIENT checkout 中找到目标 checkpoint | 搜索兼容 G2 的训练策略、来源与许可，核对视觉/状态输入、夹爪输出、单技能时序和成功/失败结果 |
+| 操作原语 | 已有语义 skill planner 和 G2 位置 IK 可达性初探 | grasp/release、support、rotate_face、regrasp、reorient 的实际执行和状态反馈；多物体抓持和双臂碰撞管理 |
+| 学习式技能 | 尚未在项目仓库、LLM_VLA 或 EVA-CLIENT checkout 中找到 G2 兼容 checkpoint | 搜索兼容策略权重并验证来源、许可、视觉/状态输入、夹爪输出、单技能时序和成功判据，或实现低速视觉伺服基线 |
 | LLM planner | 有自然语言任务计划和队列代码 | 将“求解魔方”改为高层阶段状态机；只准调用技能 catalog，不直接生成 joint targets。每次一步，成功回报后再发布下一技能 |
 | 执行监控 | 尚未有魔方状态和物理姿态协调 | 比较观测状态与预期状态。状态不一致、滑落、接触失败、相机遮挡或超时都 stop sequence 并重新观测 |
 | 评测 | 尚无基准 | 感知和面 orientation accuracy、五面补全 exact rate、solver exact recovery、单 face turn success、regrasp recovery、全局解法成功率和每次 inference 时延 |
@@ -70,26 +70,31 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 
 ### P1：机器人模型与仿真最小闭环
 
-- `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、86 个机器人 geoms 和 18 个 equality constraints。转换脚本保留 mimic/loop 约束并移除 mimic 独立 actuator。转换器仍丢弃非对角惯性项，因此当前结果仅用于模型加载、运动学、渲染和桌面场景开发。开始接触/夹持测试前需处理并验证惯性近似。
+- `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、86 个机器人 geoms 和 18 个 equality constraints。转换脚本保留 mimic/loop 约束并用主轴对角化精确保留完整 URDF 惯性张量；G2 转换渲染测试不再产生丢弃惯性项警告。
 - `convert_g2_to_mjcf.py` 已在左右腕 link 添加 RGB-D 相机，固定姿态 smoke test 及场景运行器均能输出 640×480 RGB 与深度帧。相机目前依据初始姿态瞄准桌面工位中心，外参是假设值，需用实测安装位姿和图像检查校准。
-- 通过双臂工作空间和碰撞测试确定桌面抓取位、支撑位、拨转位及正常夹取复位位，验证目标方位的标准 90 度转面可达性。
-- `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景，并以固定 seed 执行 `stationary_random` 和 `motion_then_stop` 两种运动模式。场景生成使用真值轨迹驱动目标移动。针对腕部 RGB-D 渲染，`cube_vision.py` 已有颜色组件检测和 `StableCubeTracker`，运动模式测试确认移动窗口内不会误报 stable。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
-- `cube_vision.py` 已从仿真 RGB-D 帧分割彩色贴纸组件，按像素距离和深度一致性聚类，再将可见贴纸簇追踪点投影到世界系。`StableCubeTracker` 要求该点持续低速且归一化 RGB 外观变化低于阈值。检测器已在 MuJoCo wrist frame 上端到端测试。
-- 视觉追踪点是可见贴纸簇的表面参考点，不是精确魔方几何中心。颜色解码尚未把 9 个贴纸映射到 URFDLB facelets，外观变化是朝向运动 proxy，不是角速度测量。
-- 固定场景、合法 scramble、两种初始化模式及 RGB-D 视觉跟踪的 Windows 项目测试为 28 项通过。
-- 将 G2 移动底盘停靠并固定在桌面工位，以隔离导航因素。测试双臂能否到达魔方夹持、转面和补拍姿势。只有未来改用 G1 双足对照时，才需要锁定下肢或评估稳定站姿。
+- 基于位置 IK 和 MuJoCo 几何检查，双臂分别能从当前初始姿态将末端中心移到魔方侧面预抓取偏移约 90 mm、目标高度 0.78–0.82 m，魔方中心 x≤0.87 m 的抽样工作区内，位置误差 <0.5 mm 且该初始预抓取对测试无碰撞。x=0.90 m 边缘位开始出现碰撞/可达性边界，默认随机 X 范围因此收紧到 0.76–0.87 m。55 mm 侧向夹爪接触姿态与夹爪基座几何有约 18–24 mm 穿透，故实际抓取、双臂协同、90 度转面和更大 y 范围尚未验证。
+- `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景并执行两种 seed 场景。场景目标运动由真值轨迹驱动；视觉跟踪/解码则从 RGB-D 帧独立检测。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
+- `cube_vision.py` 已从仿真 RGB-D 帧检测彩色贴纸组件并跟踪世界系表面参考点。`cube_facelets_vision.py` 接收调用方同步的左、右腕部 RGB-D 视图，每次最多两路，并输出方向规范化的部分 URFDLB facelets。只有唯一且两两一致、中心位置在 `cube_size / 6` 范围内的面中心候选会被接受；并列歧义返回 `needs_reorient`。Decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`，测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
+- 对固定版本 G2 模型的探索性腕部相机渲染中，seed 1、3、41 得到有效 partial facelets，分别含 17、25、26 个已知格且对照真值无 oracle mismatch。seed 0、8 因中心共识有歧义而安全返回 `needs_reorient`。这些是仿真图像结果，不是实体腕部相机或机器人测试。
+- 完整 G2 stationary 场景在 WSL MuJoCo 4.1.0 EGL 渲染出 640×480 RGB/depth，并报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次观察后报告 `stable_at_end: true`。机器人关节在该运行器中保持初始姿态。
+- 完整项目测试在 Windows 和 WSL Ubuntu 24.04.5 / Python 3.12.3 均为 77 passed。两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- 将 G2 移动底盘停靠并固定在桌面工位，以隔离导航因素。预抓取位置 IK 在抽样工作区已验证，实际夹持、支撑、转面和补拍姿势还需解决夹爪底座碰撞再测试。只有未来改用 G1 双足对照时，才需要锁定下肢或评估稳定站姿。
 - 参考 `reBot_RS_Camera-Follow` 的 RGB-D 采样、目标三维滤波、相机运动补偿、视觉伺服和桌面保护结构。将手掌识别替换为魔方检测和位姿追踪，并新增独立的魔方静止许可。
-- 对两种魔方初始化模式验证目标跟踪。仅当目标置信度足够且新图像帧内的位置、平移速度和角速度持续满足配置阈值时开放抓取。相机丢帧或目标重新运动时清空稳定计数。
+- 两种初始化模式均已验证贴纸簇视觉检测、RGB-D 表面点投影和运动中不误报稳定。当前 tracker 以线速度和 RGB 外观变化 proxy 开放/重置稳定窗口，不估计完整角速度或魔方四元数。RGB-D 相机运动补偿和相机丢帧处理仍需接入实测关节反馈验证。
 - 为用于桌面跟踪的相机添加 optical frame 和 RGB/RGB-D sensor。通过已知桌面和标定物验证视野、深度、外参及目标相机运动补偿。
 - 为魔方每一层建可独立旋转 joint，先测试支撑和摩擦，不接 policy。
-- 交付模型包、启动入口、sensor stream 可视化和单个臂关节/夹爪 smoke test。
+- 已交付模型转换、桌面场景、RGB-D stream 可视化和相机渲染 smoke test。双臂当前为固定初始姿态，尚未执行机械臂关节或夹爪动作 smoke test。
 - 门槛是腕部视频连续帧无丢失、TF 变换正确、两臂可夹持不碰撞，机器人和底盘回到工位复位姿态后结果可重复。
 
 ### P2：视觉读取与五面补全
 
-- 从相机固定方向读面 patch 和 grid cells。对颜色空间做 camera white balance/lighting calibration，输出 `face_id`、orientation、九格颜色、每格置信和整面质量。
+- `cube_facelets_vision.py` 接收调用方同步的最多两路腕部 RGB-D 视图，解码方向规范化的可见部分 URFDLB facelets，并按唯一、两两一致且处于 `cube_size / 6` 内的中心候选判定可见面朝向。候选打平时返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
+- 对 AgiBot G2 仿真模型的腕部相机视角进行探索性检查时，seed 1、3、41 输出有效 partial facelets（17、25、26 个已知格），与场景真值对照未见 mismatch；seed 0、8 安全返回 `needs_reorient`。这些不代表真实相机泛化。decoder 与 `rubik_partial.py` 尚未组成自动任务 runtime 流程；另见下文离线 sweep 的手动组合验证。
+- WSL 用固定腕部相机 mount 对 AgiBot G2 仿真模型在空中固定中心位置渲染 24 种离散朝向。10/24 产生 partial facelets，合并覆盖 53/54 格且重叠观测零分歧，内容为五个完整面及 L 面 8/9 格。离线将 L 面全部遮为未知后，`infer_missing_face` 返回唯一状态并精确匹配场景 scramble；`solve_facelets` 返回 22 步，回放至 solved。姿态扫描没有机器人运动或抓取，离线合并也未接入任务 runtime。
+- 后续需做实体/目标相机的颜色与外参标定、机械臂运动补偿、跨多次重定向的观测融合和运行时读面。当前 table-plane 输入只约束中心高度，少面时的完整几何中心解仍有限。
+- 对颜色空间做 camera white balance/lighting calibration，最终输出 `face_id`、orientation、九格颜色、每格置信和整面质量，并连接到 `rubik_partial.py`。
 - `rubik_partial.py` 已接受 canonical 54 格状态中恰好一个完整未知面，校验已知固定中心和剩余颜色数后枚举未知面其余八格，并由状态合法性检查筛选。仅唯一候选才返回 `unique`。测试覆盖六种缺面、三个合法打乱、多解和无解。
-- RGB-D detector 目前只跟踪可见贴纸簇和稳定性，尚未把九格识别结果转换到 canonical facelet orientation。五面补全已通过结构化状态输入测试，尚未连接相机读面结果。
+- RGB-D 视觉解码目前输出方向规范化的可见 facelet cells 和含 `?` 的 partial facelets。`rubik_partial.py` 五面唯一补全尚未由任务 runtime 调用，低置信格的多帧证据融合与实际第六面补拍动作也尚未接入。
 - 统一采用经过标定的正常照明。记录颜色校准参数、相机白平衡和桌面光照配置。低于置信阈值时停止 decode，调整观察姿态并重读，不编造格色。
 - 规范 U/R/F/D/L/B 面绕向和相邻格拓扑。将 5 面识别结果映射为 cubie partial assignment。用剩余中心颜色判定缺面色，再枚举 corner/edge cubie 完整候选并执行六色计数、角 twist sum、棱 flip sum、corner/edge permutation parity 检查。
 - 如果约束给出零解或多解，输出 `uncertain`，由 LLM 阶段调度器调用预定义的 `reorient_cube` 技能，让机械臂把魔方翻转到可见第六面。读取后按记录的姿态变换映射面方向，再调用 `restore_cube_pose` 将魔方送回约定工作位并确认没有滑动或转面漂移。
@@ -132,7 +137,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 - 对随机合法 scramble 从相机图像输入跑完 observe、五面补全/补拍、solver、逐技能调用、每步再观察，直到 solved。
 - 在固定的标定正常照明下，注入状态识别错误、目标跟踪丢失、grasp slip、动作超时、单步执行失败、FPS 下降和 TCP 断线。
 - 记录 face perception accuracy、五面唯一状态率、每 face turn accuracy、动作成功率、恢复成功率、端到端 solve rate、每步耗时、机器人 collision/limit violation。
-- 只有状态估计与单动作闭环门槛稳定后，才进行完整多步任务；完整任务成功后再做仿真到真实迁移考核。
+- 只有图像状态估计、预抓取/夹持和单动作闭环门槛稳定后，才进行完整多步任务。当前可达性结果仅覆盖预抓取位置 IK，不是抓取验证。完整仿真任务成功并取得硬件和控制策略后，再做仿真到真实迁移考核。
 
 ## 平台选择门槛
 
