@@ -1,0 +1,594 @@
+"""Read visible, oriented sticker grids from calibrated RGB-D observations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from rubik_state import FACES
+
+
+COLOR_TO_FACE = {
+    "white": "U",
+    "red": "R",
+    "green": "F",
+    "yellow": "D",
+    "orange": "L",
+    "blue": "B",
+}
+FACE_AXIS = {
+    "U": (2, 1),
+    "D": (2, -1),
+    "R": (1, -1),
+    "L": (1, 1),
+    "F": (0, -1),
+    "B": (0, 1),
+}
+
+
+@dataclass(frozen=True)
+class VisibleFaceGrid:
+    face_id: str
+    cells: tuple[tuple[str | None, str | None, str | None], ...]
+    confidence: float
+    normal_world: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class FaceletVisionResult:
+    status: str
+    partial_facelets: str | None
+    visible_faces: tuple[VisibleFaceGrid, ...]
+    cube_center_world: tuple[float, float, float] | None
+    cube_rotation_world: tuple[tuple[float, float, float], ...] | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class _Sticker:
+    color_name: str
+    point_world: np.ndarray
+    normal_world: np.ndarray
+    pixels: int
+
+
+@dataclass(frozen=True)
+class _PlaneGroup:
+    stickers: tuple[_Sticker, ...]
+    normal_world: np.ndarray
+    face_center_world: np.ndarray
+    cube_center_world: np.ndarray
+    face_id: str
+    grid_basis_world: np.ndarray
+    grid_center_world: np.ndarray
+    grid_centers_world: np.ndarray
+    grid_center_sticker: _Sticker
+
+
+class RGBDFaceletDecoder:
+    """Decode visible faces without simulator pose or sticker-state inputs.
+
+    The decoder uses only the RGB image, metric depth, camera calibration,
+    configured center-color mapping, and physical cube size. It returns a
+    partial canonical facelet string only when plane/grid orientation is
+    geometrically identifiable. Ambiguous views request reorientation.
+    """
+
+    def __init__(
+        self,
+        *,
+        cube_size_m: float = 0.055,
+        sticker_thickness_m: float = 0.00035,
+        color_to_face: dict[str, str] | None = None,
+        minimum_face_stickers: int = 5,
+    ):
+        if cube_size_m <= 0 or sticker_thickness_m < 0:
+            raise ValueError("cube size must be positive and sticker thickness non-negative")
+        mapping = COLOR_TO_FACE if color_to_face is None else color_to_face
+        if set(mapping.values()) != set(FACES) or len(mapping) != 6:
+            raise ValueError("color_to_face must map six distinct colors to URFDLB")
+        self.cube_size_m = cube_size_m
+        self.sticker_thickness_m = sticker_thickness_m
+        self.color_to_face = dict(mapping)
+        self.minimum_face_stickers = minimum_face_stickers
+
+    def decode(
+        self,
+        rgb: np.ndarray,
+        depth_m: np.ndarray,
+        *,
+        fovy_rad: float,
+        camera_position_world: tuple[float, float, float],
+        camera_rotation_world: np.ndarray,
+        table_plane_world: tuple[tuple[float, float, float], float] | None = None,
+    ) -> FaceletVisionResult:
+        if rgb.ndim != 3 or rgb.shape[2] != 3 or depth_m.shape != rgb.shape[:2]:
+            raise ValueError("RGB and depth inputs must have matching H×W dimensions")
+        if not 0 < fovy_rad < np.pi:
+            raise ValueError("fovy_rad must be between zero and pi")
+        camera_rotation = np.asarray(camera_rotation_world, dtype=np.float64)
+        if camera_rotation.shape != (3, 3):
+            raise ValueError("camera_rotation_world must be 3×3")
+
+        stickers = self._find_stickers(
+            rgb,
+            depth_m,
+            fovy_rad,
+            np.asarray(camera_position_world, dtype=np.float64),
+            camera_rotation,
+        )
+        view = (rgb, depth_m, fovy_rad, np.asarray(camera_position_world, dtype=np.float64), camera_rotation)
+        return self._decode_stickers(stickers, [view], table_plane_world)
+
+    def decode_multiview(
+        self,
+        observations: list[
+            tuple[np.ndarray, np.ndarray, float, tuple[float, float, float], np.ndarray]
+        ],
+        *,
+        table_plane_world: tuple[tuple[float, float, float], float] | None = None,
+    ) -> FaceletVisionResult:
+        """Merge timestamp-synchronized camera sticker observations in world space."""
+        if not observations:
+            raise ValueError("at least one RGB-D camera observation is required")
+        stickers = []
+        views = []
+        for rgb, depth, fovy, camera_position, camera_rotation in observations:
+            if rgb.ndim != 3 or rgb.shape[2] != 3 or depth.shape != rgb.shape[:2]:
+                raise ValueError("RGB and depth inputs must have matching H×W dimensions")
+            if not 0 < fovy < np.pi:
+                raise ValueError("fovy_rad must be between zero and pi")
+            rotation = np.asarray(camera_rotation, dtype=np.float64)
+            if rotation.shape != (3, 3):
+                raise ValueError("camera_rotation_world must be 3×3")
+            camera_position_array = np.asarray(camera_position, dtype=np.float64)
+            views.append((rgb, depth, fovy, camera_position_array, rotation))
+            stickers.extend(
+                self._find_stickers(
+                    rgb,
+                    depth,
+                    fovy,
+                    camera_position_array,
+                    rotation,
+                )
+            )
+        return self._decode_stickers(stickers, views, table_plane_world)
+
+    def _decode_stickers(
+        self,
+        stickers: list[_Sticker],
+        views: list[tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]],
+        table_plane_world: tuple[tuple[float, float, float], float] | None,
+    ) -> FaceletVisionResult:
+        groups = self._group_planes(stickers)
+        face_groups = []
+        for group in groups:
+            face_group = self._fit_face_grid(group)
+            if face_group is not None:
+                face_groups.append(face_group)
+
+        if len(face_groups) < 2:
+            return self._needs_reorient("fewer_than_two_oriented_faces", face_groups)
+
+        consistent_groups = self._select_center_consistent_face_groups(face_groups)
+        if consistent_groups is None:
+            return self._needs_reorient("cube_orientation_ambiguous", face_groups)
+        face_groups = consistent_groups
+
+        rotation = self._cube_rotation(face_groups)
+        if rotation is None:
+            return self._needs_reorient("cube_orientation_ambiguous", face_groups)
+
+        centers = np.asarray([group.cube_center_world for group in face_groups])
+        if table_plane_world is not None:
+            face_groups = self._constrain_center_with_table(face_groups, rotation, table_plane_world)
+            centers = np.asarray([group.cube_center_world for group in face_groups])
+        cube_center = np.mean(centers, axis=0)
+        partial = ["?"] * 54
+        visible = []
+
+        for group in face_groups:
+            cells: list[list[str | None]] = [[None] * 3 for _ in range(3)]
+            assigned = set()
+            face_index = FACES.index(group.face_id)
+            predicted = self._canonical_sticker_centers(group.face_id, cube_center, rotation)
+            for cell, world_point in enumerate(predicted):
+                row, column = divmod(cell, 3)
+                facelet_color = self._sample_color_at_world_point(world_point, group, views)
+                if facelet_color is not None:
+                    cells[row][column] = facelet_color
+                    partial[face_index * 9 + row * 3 + column] = facelet_color
+                    assigned.add(cell)
+            coverage = len(assigned) / 9
+            if cells[1][1] != group.face_id:
+                return self._needs_reorient("center_color_or_grid_orientation_ambiguous", face_groups)
+            visible.append(
+                VisibleFaceGrid(
+                    face_id=group.face_id,
+                    cells=tuple(tuple(row) for row in cells),
+                    confidence=coverage,
+                    normal_world=tuple(float(value) for value in group.normal_world),
+                )
+            )
+
+        return FaceletVisionResult(
+            status="partial_faces",
+            partial_facelets="".join(partial),
+            visible_faces=tuple(visible),
+            cube_center_world=tuple(float(value) for value in cube_center),
+            cube_rotation_world=tuple(tuple(float(value) for value in row) for row in rotation),
+            reason=None,
+        )
+
+    def _select_center_consistent_face_groups(
+        self, groups: list[_PlaneGroup]
+    ) -> list[_PlaneGroup] | None:
+        """Select the largest unique center-consistent, orientable face set."""
+        # Allow fit noise up to half a pitch while rejecting one-cell shifts.
+        center_tolerance_m = self.cube_size_m / 6
+        clusters: dict[tuple[int, ...], list[_PlaneGroup]] = {}
+        for reference in groups:
+            candidate_indices = tuple(
+                index
+                for index, candidate in enumerate(groups)
+                if np.linalg.norm(candidate.cube_center_world - reference.cube_center_world)
+                <= center_tolerance_m
+            )
+            candidate_groups = [groups[index] for index in candidate_indices]
+            clusters[candidate_indices] = candidate_groups
+
+        if not clusters:
+            return None
+        largest_cluster_size = max(len(cluster) for cluster in clusters.values())
+        largest_clusters = [
+            cluster for cluster in clusters.values() if len(cluster) == largest_cluster_size
+        ]
+        if len(largest_clusters) != 1 or len(largest_clusters[0]) < 2:
+            return None
+        selected_groups = largest_clusters[0]
+        if self._cube_rotation(selected_groups) is None:
+            return None
+        return selected_groups
+
+    def _sample_color_at_world_point(
+        self,
+        world_point: np.ndarray,
+        group: _PlaneGroup,
+        views: list[tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]],
+    ) -> str | None:
+        best_counts: dict[str, int] = {}
+        for rgb, depth, fovy, camera_position, camera_rotation in views:
+            if np.dot(group.normal_world, camera_position - world_point) <= 0:
+                continue
+            point_camera = camera_rotation.T @ (world_point - camera_position)
+            depth_expected = -float(point_camera[2])
+            if depth_expected <= 0:
+                continue
+            focal = (rgb.shape[0] / 2) / np.tan(fovy / 2)
+            pixel_x = int(round(rgb.shape[1] / 2 + focal * point_camera[0] / depth_expected))
+            pixel_y = int(round(rgb.shape[0] / 2 - focal * point_camera[1] / depth_expected))
+            if not (1 <= pixel_x < rgb.shape[1] - 1 and 1 <= pixel_y < rgb.shape[0] - 1):
+                continue
+            depth_patch = depth[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
+            valid = depth_patch[np.isfinite(depth_patch) & (depth_patch > 0)]
+            if len(valid) < 3 or abs(float(np.median(valid)) - depth_expected) > max(0.025, depth_expected * 0.035):
+                continue
+
+            rgb_patch = rgb[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
+            hue, saturation, value = cv2.split(cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV))
+            masks = {
+                "red": (((hue < 8) | (hue > 172)) & (saturation > 85) & (value > 35)),
+                "orange": ((hue >= 8) & (hue < 23) & (saturation > 100) & (value > 35)),
+                "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
+                "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
+                "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
+                "white": ((saturation < 55) & (value > 135)),
+            }
+            for color_name, mask in masks.items():
+                best_counts[color_name] = max(best_counts.get(color_name, 0), int(mask.sum()))
+        if not best_counts:
+            return None
+        sorted_counts = sorted(best_counts.items(), key=lambda item: item[1], reverse=True)
+        if sorted_counts[0][1] < 4 or (len(sorted_counts) > 1 and sorted_counts[0][1] == sorted_counts[1][1]):
+            return None
+        return self.color_to_face[sorted_counts[0][0]]
+
+    def _find_stickers(
+        self,
+        rgb: np.ndarray,
+        depth_m: np.ndarray,
+        fovy_rad: float,
+        camera_position: np.ndarray,
+        camera_rotation: np.ndarray,
+    ) -> list[_Sticker]:
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        hue, saturation, value = cv2.split(hsv)
+        color_masks = {
+            "red": (((hue < 8) | (hue > 172)) & (saturation > 85) & (value > 35)),
+            "orange": ((hue >= 8) & (hue < 23) & (saturation > 100) & (value > 35)),
+            "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
+            "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
+            "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
+            "white": ((saturation < 55) & (value > 135)),
+        }
+        focal = (rgb.shape[0] / 2) / np.tan(fovy_rad / 2)
+        kernel = np.ones((2, 2), dtype=np.uint8)
+        stickers = []
+        for color_name, mask in color_masks.items():
+            eroded = cv2.erode(mask.astype(np.uint8), kernel)
+            count, labels, stats, centers = cv2.connectedComponentsWithStats(eroded, 8)
+            for label in range(1, count):
+                x, y, width, height, area = (int(value) for value in stats[label])
+                if not 5 <= area <= 180 or not 0.5 <= width / max(height, 1) <= 2.0:
+                    continue
+                ys, xs = np.where(labels == label)
+                depths = depth_m[ys, xs]
+                valid = np.isfinite(depths) & (depths > 0.08) & (depths < 1.8)
+                if np.count_nonzero(valid) < 6:
+                    continue
+                xs, ys, depths = xs[valid], ys[valid], depths[valid]
+                x_camera = (xs - rgb.shape[1] / 2) * depths / focal
+                y_camera = (rgb.shape[0] / 2 - ys) * depths / focal
+                points_camera = np.column_stack((x_camera, y_camera, -depths))
+                points_world = camera_position + points_camera @ camera_rotation.T
+                point = np.mean(points_world, axis=0)
+                if len(points_world) < 8:
+                    continue
+                centered = points_world - point
+                covariance = centered.T @ centered / len(centered)
+                eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+                if eigenvalues[1] <= 1e-10 or eigenvalues[0] / eigenvalues[1] > 0.35:
+                    continue
+                normal = eigenvectors[:, 0]
+                if np.dot(normal, camera_position - point) < 0:
+                    normal = -normal
+                stickers.append(_Sticker(color_name, point, normal, int(len(points_world))))
+        return stickers
+
+    def _group_planes(self, stickers: list[_Sticker]) -> list[tuple[_Sticker, ...]]:
+        tolerance = np.cos(np.deg2rad(20))
+        remaining = set(range(len(stickers)))
+        groups = []
+        while remaining:
+            seed = remaining.pop()
+            seed_sticker = stickers[seed]
+            seed_plane = float(np.dot(seed_sticker.normal_world, seed_sticker.point_world))
+            group_indices = {seed}
+            frontier = [seed]
+            while frontier:
+                frontier.pop()
+                neighbors = []
+                for candidate in remaining:
+                    b = stickers[candidate]
+                    same_normal = float(np.dot(seed_sticker.normal_world, b.normal_world)) >= tolerance
+                    same_plane = (
+                        abs(float(np.dot(seed_sticker.normal_world, b.point_world)) - seed_plane) < 0.012
+                    )
+                    if same_normal and same_plane:
+                        neighbors.append(candidate)
+                for neighbor in neighbors:
+                    remaining.remove(neighbor)
+                    group_indices.add(neighbor)
+                    frontier.append(neighbor)
+            if len(group_indices) >= self.minimum_face_stickers:
+                groups.append(tuple(stickers[index] for index in group_indices))
+        return groups
+
+    def _fit_face_grid(self, stickers: tuple[_Sticker, ...]) -> _PlaneGroup | None:
+        normals = np.asarray([sticker.normal_world for sticker in stickers])
+        normal = np.mean(normals, axis=0)
+        normal /= np.linalg.norm(normal)
+        if any(np.dot(normal, item) < np.cos(np.deg2rad(20)) for item in normals):
+            return None
+        points = np.asarray([sticker.point_world for sticker in stickers])
+        plane_offset = float(np.mean(points @ normal))
+        projected = points - np.outer(points @ normal - plane_offset, normal)
+        pitch = self.cube_size_m / 3
+        grid_fit = self._fit_grid_lattice(projected, normal, pitch)
+        if grid_fit is None:
+            return None
+        grid_center, basis, assigned = grid_fit
+        center_sticker_index = assigned.get(4)
+        if center_sticker_index is None:
+            return None
+        face_id = self.color_to_face[stickers[center_sticker_index].color_name]
+        cube_center = grid_center - normal * (self.cube_size_m / 2 + self.sticker_thickness_m)
+        grid_centers = np.asarray(
+            [
+                grid_center
+                + basis[:, 0] * ((row - 1) * pitch)
+                + basis[:, 1] * ((column - 1) * pitch)
+                for row in range(3)
+                for column in range(3)
+            ]
+        )
+        return _PlaneGroup(
+            stickers=stickers,
+            normal_world=normal,
+            face_center_world=grid_center,
+            cube_center_world=cube_center,
+            face_id=face_id,
+            grid_basis_world=basis,
+            grid_center_world=grid_center,
+            grid_centers_world=grid_centers,
+            grid_center_sticker=stickers[center_sticker_index],
+        )
+
+    @staticmethod
+    def _fit_grid_lattice(
+        points_world: np.ndarray,
+        normal_world: np.ndarray,
+        pitch: float,
+    ) -> tuple[np.ndarray, np.ndarray, dict[int, int]] | None:
+        """RANSAC a two-axis sticker-center lattice under perspective projection."""
+        seed_basis = np.linalg.eigh(np.cov(points_world.T))[1][:, -2:]
+        origin = np.mean(points_world, axis=0)
+        seed_coordinates = (points_world - origin) @ seed_basis
+        offsets = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0), (1, 1)]
+        short_vectors = []
+        for first in range(len(points_world)):
+            for second in range(first + 1, len(points_world)):
+                vector = seed_coordinates[second] - seed_coordinates[first]
+                length = float(np.linalg.norm(vector))
+                if 0.72 * pitch <= length <= 1.30 * pitch:
+                    unit = vector / length
+                    if not any(abs(float(np.dot(unit, existing))) > 0.985 for existing in short_vectors):
+                        short_vectors.append(unit)
+                    negative = -unit
+                    if not any(abs(float(np.dot(negative, existing))) > 0.985 for existing in short_vectors):
+                        short_vectors.append(negative)
+
+        best = None
+        best_score = (-1, -1, float("inf"))
+        tolerance = pitch * 0.36
+        for first_index, row_axis in enumerate(short_vectors):
+            for column_axis in short_vectors[first_index + 1 :]:
+                if abs(float(np.dot(row_axis, column_axis))) > 0.30:
+                    continue
+                basis_2d = np.column_stack((row_axis, column_axis))
+                basis_3d = seed_basis @ basis_2d
+                for anchor_index, anchor in enumerate(seed_coordinates):
+                    for row_offset, column_offset in offsets:
+                        center_2d = anchor - row_axis * row_offset * pitch - column_axis * column_offset * pitch
+                        coordinates = (seed_coordinates - center_2d) @ basis_2d
+                        lattice = np.rint(coordinates / pitch).astype(int)
+                        residuals = np.linalg.norm(coordinates - lattice * pitch, axis=1)
+                        assignments: dict[int, int] = {}
+                        for sticker_index, (row_index, column_index) in enumerate(lattice):
+                            if not (-1 <= row_index <= 1 and -1 <= column_index <= 1):
+                                continue
+                            if residuals[sticker_index] > tolerance:
+                                continue
+                            cell_index = int((row_index + 1) * 3 + column_index + 1)
+                            previous = assignments.get(cell_index)
+                            if previous is None or residuals[sticker_index] < residuals[previous]:
+                                assignments[cell_index] = sticker_index
+                        residual = (
+                            float(np.mean([residuals[index] for index in assignments.values()]))
+                            if assignments
+                            else float("inf")
+                        )
+                        score = (len(assignments), int(4 in assignments), -residual)
+                        if score > best_score:
+                            best_score = score
+                            center_world = origin + seed_basis @ center_2d
+                            best = (center_world, basis_3d, assignments)
+        if best is None or best_score[0] < 5 or best_score[1] != 1:
+            return None
+        return best
+
+    def _face_grid_centers(
+        self,
+        face_id: str,
+        grid_center: np.ndarray,
+        basis: np.ndarray,
+        axis_centers: np.ndarray,
+    ) -> np.ndarray:
+        pitch = self.cube_size_m / 3
+        coordinates = {
+            "U": lambda row, column: ((1 - row) * pitch, (1 - column) * pitch),
+            "D": lambda row, column: ((row - 1) * pitch, (1 - column) * pitch),
+            "F": lambda row, column: ((1 - column) * pitch, (1 - row) * pitch),
+            "B": lambda row, column: ((column - 1) * pitch, (1 - row) * pitch),
+            "R": lambda row, column: ((column - 1) * pitch, (1 - row) * pitch),
+            "L": lambda row, column: ((1 - column) * pitch, (1 - row) * pitch),
+        }
+        points = []
+        for row in range(3):
+            for column in range(3):
+                offset = np.asarray(coordinates[face_id](row, column))
+                points.append(grid_center + basis @ offset)
+        return np.asarray(points)
+
+    def _cube_rotation(self, groups: list[_PlaneGroup]) -> np.ndarray | None:
+        columns: list[np.ndarray | None] = [None, None, None]
+        for group in groups:
+            axis, sign = FACE_AXIS[group.face_id]
+            candidate = group.normal_world * sign
+            if columns[axis] is not None and np.dot(columns[axis], candidate) < 0.8:
+                return None
+            columns[axis] = candidate if columns[axis] is None else columns[axis] + candidate
+        present = [index for index, column in enumerate(columns) if column is not None]
+        if len(present) < 2:
+            return None
+        for index in present:
+            columns[index] /= np.linalg.norm(columns[index])
+        if columns[0] is None:
+            columns[0] = np.cross(columns[1], columns[2])
+        elif columns[1] is None:
+            columns[1] = np.cross(columns[2], columns[0])
+        elif columns[2] is None:
+            columns[2] = np.cross(columns[0], columns[1])
+        matrix = np.column_stack(columns)
+        if np.linalg.det(matrix) < 0.8:
+            return None
+        left, _, right = np.linalg.svd(matrix)
+        rotation = left @ right
+        return rotation if np.linalg.det(rotation) > 0 else None
+
+    def _canonical_sticker_centers(self, face_id: str, center: np.ndarray, rotation: np.ndarray) -> np.ndarray:
+        half = self.cube_size_m / 2 + self.sticker_thickness_m
+        pitch = self.cube_size_m / 3
+        local_positions = {
+            "U": lambda row, col: ((1 - row) * pitch, (1 - col) * pitch, half),
+            "D": lambda row, col: ((row - 1) * pitch, (1 - col) * pitch, -half),
+            "F": lambda row, col: (-half, (1 - col) * pitch, (1 - row) * pitch),
+            "B": lambda row, col: (half, (col - 1) * pitch, (1 - row) * pitch),
+            "R": lambda row, col: ((col - 1) * pitch, -half, (1 - row) * pitch),
+            "L": lambda row, col: ((1 - col) * pitch, half, (1 - row) * pitch),
+        }
+        return np.asarray(
+            [center + rotation @ np.asarray(local_positions[face_id](row, col)) for row in range(3) for col in range(3)]
+        )
+
+    def _constrain_center_with_table(
+        self,
+        groups: list[_PlaneGroup],
+        rotation: np.ndarray,
+        table_plane_world: tuple[tuple[float, float, float], float],
+    ) -> list[_PlaneGroup]:
+        normal = np.asarray(table_plane_world[0], dtype=np.float64)
+        offset = float(table_plane_world[1])
+        if normal.shape != (3,) or not np.all(np.isfinite(normal)) or not np.isfinite(offset):
+            raise ValueError("table_plane_world must contain a finite 3D normal and plane offset")
+        normal /= np.linalg.norm(normal)
+        if abs(float(np.dot(normal, rotation[:, 2]))) < np.cos(np.deg2rad(20)):
+            raise ValueError("table plane normal is inconsistent with the cube's canonical U axis")
+        if np.dot(normal, rotation[:, 2]) < 0:
+            normal = -normal
+            offset = -offset
+        target_height = offset + self.cube_size_m / 2
+        constrained = []
+        for group in groups:
+            center = group.cube_center_world + normal * (
+                target_height - float(np.dot(normal, group.cube_center_world))
+            )
+            constrained.append(
+                _PlaneGroup(
+                    stickers=group.stickers,
+                    normal_world=group.normal_world,
+                    face_center_world=group.face_center_world,
+                    cube_center_world=center,
+                    face_id=group.face_id,
+                    grid_basis_world=group.grid_basis_world,
+                    grid_center_world=group.grid_center_world,
+                    grid_centers_world=group.grid_centers_world,
+                    grid_center_sticker=group.grid_center_sticker,
+                )
+            )
+        return constrained
+
+    @staticmethod
+    def _needs_reorient(reason: str, groups: list[_PlaneGroup]) -> FaceletVisionResult:
+        visible = tuple(
+            VisibleFaceGrid(
+                face_id=group.face_id,
+                cells=((None, None, None), (None, group.face_id, None), (None, None, None)),
+                confidence=len(group.stickers) / 9,
+                normal_world=tuple(float(value) for value in group.normal_world),
+            )
+            for group in groups
+        )
+        return FaceletVisionResult("needs_reorient", None, visible, None, None, reason)
