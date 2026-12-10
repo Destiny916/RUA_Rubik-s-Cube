@@ -343,3 +343,37 @@ def test_fit_face_grid_keeps_five_valid_sticker_hits_usable():
     true_l = _plane_group("L", (0, -1, 0), (0, 0, 0))
     selected_groups = decoder._select_center_consistent_face_groups([fitted_face, true_l])
     assert selected_groups == [fitted_face, true_l]
+
+
+def test_table_plane_constraint_is_invariant_to_plane_equation_scale():
+    decoder = RGBDFaceletDecoder()
+    groups = [_plane_group("U", (0, 0, 1), (0.2, 0.3, 0.7))]
+    rotation = np.eye(3)
+
+    unit_center = decoder._constrain_center_with_table(
+        groups, rotation, ((0, 0, 1), 0.63)
+    )[0].cube_center_world
+    scaled_centers = [
+        decoder._constrain_center_with_table(
+            groups, rotation, ((0, 0, 2 * scale), 1.26 * scale)
+        )[0].cube_center_world
+        for scale in (1, -1)
+    ]
+
+    for scaled_center in scaled_centers:
+        assert unit_center == pytest.approx(scaled_center)
+    assert unit_center[2] == pytest.approx(0.63 + decoder.cube_size_m / 2)
+
+
+@pytest.mark.parametrize(
+    "normal",
+    ((0, 0, 0), (float("nan"), 0, 1), (float("inf"), 0, 1), (0, 0)),
+)
+def test_table_plane_constraint_rejects_invalid_normals(normal):
+    decoder = RGBDFaceletDecoder()
+    groups = [_plane_group("U", (0, 0, 1), (0, 0, 0))]
+
+    with pytest.raises(ValueError, match="normal must be a finite, non-zero 3D vector"):
+        decoder._constrain_center_with_table(
+            groups, np.eye(3), (normal, 0.63)
+        )

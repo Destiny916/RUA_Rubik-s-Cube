@@ -556,9 +556,15 @@ class RGBDFaceletDecoder:
     ) -> list[_PlaneGroup]:
         normal = np.asarray(table_plane_world[0], dtype=np.float64)
         offset = float(table_plane_world[1])
-        if normal.shape != (3,) or not np.all(np.isfinite(normal)) or not np.isfinite(offset):
-            raise ValueError("table_plane_world must contain a finite 3D normal and plane offset")
-        normal /= np.linalg.norm(normal)
+        if normal.shape != (3,) or not np.all(np.isfinite(normal)):
+            raise ValueError("table plane normal must be a finite, non-zero 3D vector")
+        if not np.isfinite(offset):
+            raise ValueError("table plane offset must be finite")
+        normal_magnitude = float(np.linalg.norm(normal))
+        if not np.isfinite(normal_magnitude) or normal_magnitude == 0:
+            raise ValueError("table plane normal must be a finite, non-zero 3D vector")
+        normal = normal / normal_magnitude
+        offset /= normal_magnitude
         if abs(float(np.dot(normal, rotation[:, 2]))) < np.cos(np.deg2rad(20)):
             raise ValueError("table plane normal is inconsistent with the cube's canonical U axis")
         if np.dot(normal, rotation[:, 2]) < 0:
