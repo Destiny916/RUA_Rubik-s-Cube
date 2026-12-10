@@ -24,6 +24,7 @@ LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告�
 
 - 完整项目测试在 Windows 与 WSL 均为 96 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
 - Runtime 集成测试覆盖跨观察累积、冲突后安全重观测、唯一五面补全、每个 face turn 后的图像状态核对、按序单步转动和已验证的 release/finish。测试使用 scripted planner 与 mock executor，不调用真实 GPT 或机器人。
+- `cube_kinematics.py` 提供 canonical URFDLB facelet 的逻辑/运动学状态后端，可逐个应用 solver move 并回放到 solved。它用于验证状态转移和 runtime 合同，不表示 MuJoCo 接触层转动或真实机器人动作。
 - `cube_facelets_vision.py` 从调用方同步的左、右腕部 RGB-D 视图（每次最多两路）解码方向规范化的部分 URFDLB facelets。面中心候选必须唯一、两两一致且位于 `cube_size / 6` 范围内；并列歧义返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
 - 在 WSL 固定 wrist-camera mounts 下，对 AgiBot G2 仿真模型的空中固定中心位置渲染全部 24 种离散朝向。10 个朝向输出可用 partial facelets，合并得到 53/54 格且无冲突。将唯一不完整的 L 面设为未知后，`infer_missing_face` 返回唯一状态并精确匹配 scramble；`solve_facelets` 得到 22 步并回放至 solved。此为离线仿真姿态扫描和后处理，不包含机器人运动、抓取或 runtime accumulation。
 - MuJoCo 4.1.0 G2 转换和 RGB-D 渲染已在 Windows 与 WSL 验证，结果来自仿真模型。WSL 中 stationary 与 seed 123 `motion_then_stop` 场景均报告 `stable_at_end: true`。

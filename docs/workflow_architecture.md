@@ -14,6 +14,7 @@
 - decoder 已在固定 G2 模型的仿真腕部相机渲染上作探索性检查。seed 1、3、41 有效输出 17、25、26 个已知格，与场景真值无 oracle mismatch；seed 0、8 因面中心共识歧义返回 `needs_reorient`。这不是实体硬件测试。
 - WSL 使用固定 wrist-camera mounts 对 AgiBot G2 仿真模型的空中固定中心位置渲染全部 24 种离散朝向。10/24 输出 partial facelets，其并集覆盖 53/54 格且无重叠分歧，包含五个完整面及 L 面 8/9 格。离线将不完整的 L 面设为未知后，`infer_missing_face` 返回唯一状态并精确匹配场景 scramble；`solve_facelets` 返回 22 步并回放至 solved。该过程没有机器人运动或抓取，也没有接入 runtime accumulation。
 - `rua_runtime.py` 已把 canonical RGB-D decoder result 的跨观察 facelet 累积、冲突拒绝、唯一五面补全、确定性求解、单步技能规划与 mock executor 反馈接在一起。每步只执行一个注册技能。旋转调用必须匹配 solver 队列首步，executor 必须返回 `move_applied`、同一 move 和 post-turn facelet observation。runtime 按预期 move 从当前完整状态预测下一状态，并逐格比对新观测中所有已知格，同时要求至少观测到一个预测颜色有变化的位置，避免沿用转动前的未变化单格证据。缺观测、无变化位置证据、歧义或任一格不符都会进入只允许 `stop_and_reobserve` 的恢复阶段。验证通过后以新 observation 替换旧累积状态，再推进一步。成功重观测会清除旧状态并用新观测重新求解。runtime 使用脚本化 planner/mock executor 自动测试，不连接相机、GPT endpoint、机器人关节或物理接触。
+- `cube_kinematics.py` 使用 canonical facelet 状态验证单步面转、逆转、半转和 solver 回放。它是逻辑/运动学状态层，不能替代当前 MuJoCo 单刚体场景中的物理分层转动。
 - `rubik_partial.py` 五面补全已接入 mock RUA task runtime。上述 24 朝向 sweep 仍是离线后处理，没有调用 runtime 累积流程。当前场景中的魔方是单刚体，不能由接触动力学转动单独一层。
 - 完整 G2 stationary 和 `motion_then_stop` 场景，以及 WSL MuJoCo EGL RGB-D 渲染已通过仿真验证。G2 关节在场景运行器中保持初始姿态。没有发现 G2 控制器或腕部相机硬件，没有进行真实机器人测试。
 - 位置 IK 检查只覆盖预抓取位置。实际侧向接触处有约 18–24 mm 夹爪基座穿透，抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
