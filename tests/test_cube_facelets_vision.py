@@ -262,3 +262,43 @@ def test_multiview_decoder_does_not_choose_smaller_orientable_center_cluster(mon
     assert result.status == "needs_reorient"
     assert result.partial_facelets is None
     assert result.reason == "cube_orientation_ambiguous"
+
+
+def test_multiview_decoder_rejects_chained_center_neighborhoods(monkeypatch):
+    groups = [
+        _plane_group("U", (0, 0, 1), (0, 0, 0)),
+        _plane_group("L", (0, -1, 0), (0, 0.008, 0)),
+        _plane_group("U", (0, 0, 1), (0, 0.016, 0)),
+    ]
+
+    _, result = _decode_plane_groups(monkeypatch, groups)
+
+    assert result.status == "needs_reorient"
+    assert result.partial_facelets is None
+    assert result.reason == "cube_orientation_ambiguous"
+
+
+def test_fit_face_grid_keeps_five_valid_sticker_hits_usable():
+    decoder = RGBDFaceletDecoder()
+    normal = np.asarray((0, 0, 1), dtype=np.float64)
+    pitch = decoder.cube_size_m / 3
+    face_height = decoder.cube_size_m / 2 + decoder.sticker_thickness_m
+    sticker_cells = (1, 3, 4, 5, 7)
+    stickers = []
+    for cell_index in sticker_cells:
+        row, column = divmod(cell_index, 3)
+        point = np.asarray(((row - 1) * pitch, (column - 1) * pitch, face_height))
+        color_name = "white" if cell_index == 4 else "red"
+        stickers.append(_Sticker(color_name, point, normal, 20))
+
+    fitted_face = decoder._fit_face_grid(tuple(stickers))
+
+    assert fitted_face is not None
+    assert fitted_face.face_id == "U"
+    assert fitted_face.grid_center_sticker.color_name == "white"
+    assert fitted_face.cube_center_world == pytest.approx((0, 0, 0), abs=1e-6)
+    assert len(fitted_face.stickers) == 5
+
+    true_l = _plane_group("L", (0, -1, 0), (0, 0, 0))
+    selected_groups = decoder._select_center_consistent_face_groups([fitted_face, true_l])
+    assert selected_groups == [fitted_face, true_l]

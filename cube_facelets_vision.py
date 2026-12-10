@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -228,29 +229,26 @@ class RGBDFaceletDecoder:
         """Select the largest unique center-consistent, orientable face set."""
         # Allow fit noise up to half a pitch while rejecting one-cell shifts.
         center_tolerance_m = self.cube_size_m / 6
-        clusters: dict[tuple[int, ...], list[_PlaneGroup]] = {}
-        for reference in groups:
-            candidate_indices = tuple(
-                index
-                for index, candidate in enumerate(groups)
-                if np.linalg.norm(candidate.cube_center_world - reference.cube_center_world)
-                <= center_tolerance_m
-            )
-            candidate_groups = [groups[index] for index in candidate_indices]
-            clusters[candidate_indices] = candidate_groups
-
-        if not clusters:
-            return None
-        largest_cluster_size = max(len(cluster) for cluster in clusters.values())
-        largest_clusters = [
-            cluster for cluster in clusters.values() if len(cluster) == largest_cluster_size
-        ]
-        if len(largest_clusters) != 1 or len(largest_clusters[0]) < 2:
-            return None
-        selected_groups = largest_clusters[0]
-        if self._cube_rotation(selected_groups) is None:
-            return None
-        return selected_groups
+        for cluster_size in range(len(groups), 1, -1):
+            consistent_clusters = []
+            for indices in combinations(range(len(groups)), cluster_size):
+                if all(
+                    np.linalg.norm(
+                        groups[first].cube_center_world - groups[second].cube_center_world
+                    )
+                    <= center_tolerance_m
+                    for first, second in combinations(indices, 2)
+                ):
+                    consistent_clusters.append(indices)
+            if not consistent_clusters:
+                continue
+            if len(consistent_clusters) != 1:
+                return None
+            selected_groups = [groups[index] for index in consistent_clusters[0]]
+            if self._cube_rotation(selected_groups) is None:
+                return None
+            return selected_groups
+        return None
 
     def _sample_color_at_world_point(
         self,
