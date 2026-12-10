@@ -377,3 +377,36 @@ def test_table_plane_constraint_rejects_invalid_normals(normal):
         decoder._constrain_center_with_table(
             groups, np.eye(3), (normal, 0.63)
         )
+
+
+def test_multiview_decoder_reorients_when_orientation_candidate_bound_is_exceeded(monkeypatch):
+    candidate_groups = []
+    for candidate_index in range(2 * 6 + 1):
+        if candidate_index % 2 == 0:
+            candidate_groups.append(_plane_group("U", (0, 0, 1), (0, 0, 0)))
+        else:
+            candidate_groups.append(_plane_group("L", (0, -1, 0), (0, 0, 0)))
+
+    decoder = RGBDFaceletDecoder()
+    plane_groups = [group.stickers for group in candidate_groups]
+    group_by_sticker = {
+        id(plane_group[0]): face_group
+        for plane_group, face_group in zip(plane_groups, candidate_groups, strict=True)
+    }
+    monkeypatch.setattr(decoder, "_group_planes", lambda stickers: plane_groups)
+    monkeypatch.setattr(
+        decoder,
+        "_fit_face_grid",
+        lambda stickers: group_by_sticker[id(stickers[0])],
+    )
+    monkeypatch.setattr(
+        decoder,
+        "_select_center_consistent_face_groups",
+        lambda groups: pytest.fail("candidate bound must run before subset selection"),
+    )
+
+    result = decoder._decode_stickers([], [], None)
+
+    assert result.status == "needs_reorient"
+    assert result.partial_facelets is None
+    assert result.reason == "cube_orientation_ambiguous"

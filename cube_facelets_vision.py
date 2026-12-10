@@ -27,6 +27,8 @@ FACE_AXIS = {
     "F": (0, -1),
     "B": (0, 1),
 }
+# Two wrist cameras can each contribute candidates for the six canonical faces.
+_MAX_ORIENTATION_CANDIDATES = 2 * len(FACES)
 
 
 @dataclass(frozen=True)
@@ -172,6 +174,8 @@ class RGBDFaceletDecoder:
 
         if len(face_groups) < 2:
             return self._needs_reorient("fewer_than_two_oriented_faces", face_groups)
+        if len(face_groups) > _MAX_ORIENTATION_CANDIDATES:
+            return self._needs_reorient("cube_orientation_ambiguous", face_groups)
 
         consistent_groups = self._select_center_consistent_face_groups(face_groups)
         if consistent_groups is None:
@@ -229,7 +233,8 @@ class RGBDFaceletDecoder:
         """Select the largest unique center-consistent, orientable face set."""
         # Allow fit noise up to half a pitch while rejecting one-cell shifts.
         center_tolerance_m = self.cube_size_m / 6
-        for cluster_size in range(len(groups), 1, -1):
+        maximum_unique_faces = min(len(groups), len(FACES))
+        for cluster_size in range(maximum_unique_faces, 1, -1):
             consistent_clusters = []
             for indices in combinations(range(len(groups)), cluster_size):
                 if len({groups[index].face_id for index in indices}) != cluster_size:
