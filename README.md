@@ -18,7 +18,20 @@ LLM 先根据用户任务请求观察。机器人返回图像引用、魔方物�
 
 - [工作流架构](docs/workflow_architecture.md)
 - [可行性和分阶段实施计划](docs/implementation-plan.md)
+- [G2 MuJoCo 仿真构建与运行](docs/simulation_setup.md)
 
 ## 当前阶段
 
-当前实现包含合法魔方状态校验、可复现随机打乱及确定性求解/回放校验。G2 Ominipicker 仿真模型导入和传感器场景正在验证，后续再接入目标 RUA 技能接口与可用的训练策略。
+当前实现包含合法魔方状态校验、可复现随机打乱、确定性求解/回放、G2 MuJoCo 场景和受限的 GPT 技能规划接口。魔方图像识别、RUA 技能执行器、关节/接触闭环和训练策略仍待实施。
+
+## 开发环境
+
+Windows 或 WSL Ubuntu 24.04 均可创建虚拟环境。安装状态逻辑、测试和 MuJoCo 仿真依赖后运行 `python -m pytest`。
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[test,simulation]"
+.venv\Scripts\python.exe -m pytest -q
+```
+
+高层技能 planner 默认使用 `gpt-6.2-sol`，由 `LLM_BASE_URL` 和 `LLM_API_KEY` 配置 OpenAI-compatible endpoint。planner 每次只输出一个注册技能，并校验当前阶段允许的技能及 solver 的下一步面转。
