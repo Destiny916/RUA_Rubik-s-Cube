@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import mujoco
 import numpy as np
@@ -410,3 +411,20 @@ def test_multiview_decoder_reorients_when_orientation_candidate_bound_is_exceede
     assert result.status == "needs_reorient"
     assert result.partial_facelets is None
     assert result.reason == "cube_orientation_ambiguous"
+
+
+def test_needs_reorient_confidence_clamps_multiview_detection_count(monkeypatch):
+    group = _plane_group("U", (0, 0, 1), (0, 0, 0))
+    sticker = group.grid_center_sticker
+    detections = tuple(
+        _Sticker("white", sticker.point_world.copy(), sticker.normal_world.copy(), 20)
+        for _ in range(12)
+    )
+    group = replace(group, stickers=detections)
+
+    _, result = _decode_plane_groups(monkeypatch, [group])
+
+    assert result.status == "needs_reorient"
+    assert len(result.visible_faces) == 1
+    assert result.visible_faces[0].confidence == 1.0
+    assert 0.0 <= result.visible_faces[0].confidence <= 1.0

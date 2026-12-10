@@ -133,7 +133,10 @@ class RGBDFaceletDecoder:
         *,
         table_plane_world: tuple[tuple[float, float, float], float] | None = None,
     ) -> FaceletVisionResult:
-        """Merge timestamp-synchronized camera sticker observations in world space."""
+        """Merge synchronized RGB-D observations from at most two wrist cameras.
+
+        Orientation selection is bounded to twelve fitted face candidates.
+        """
         if not observations:
             raise ValueError("at least one RGB-D camera observation is required")
         stickers = []
@@ -602,7 +605,7 @@ class RGBDFaceletDecoder:
             VisibleFaceGrid(
                 face_id=group.face_id,
                 cells=((None, None, None), (None, group.face_id, None), (None, None, None)),
-                confidence=len(group.stickers) / 9,
+                confidence=min(max(len(group.stickers) / 9, 0.0), 1.0),
                 normal_world=tuple(float(value) for value in group.normal_world),
             )
             for group in groups
