@@ -4,6 +4,13 @@ version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = ["rubik-solver-py==0.1.1"]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["rubik_state", "rubik_solver_adapter"]
+
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
