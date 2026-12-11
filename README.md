@@ -22,7 +22,7 @@ LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告�
 
 ## 当前阶段
 
-- 完整项目测试在 Windows 与 WSL 均为 247 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL 全量测试均为 253 passed。两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
 - Runtime 集成测试覆盖稳定追踪门控、抓取/持有确认、跨观察累积、冲突后安全重观测、唯一五面补全、每个 face turn 后的图像状态核对、按序单步转动、按需 regrasp 和已验证的 release/finish。测试使用 scripted planner 与 mock executor，不调用真实 GPT 或机器人。
 - Runtime 以 `track_cube_until_stable` 为起点，只接受未重放的 target report，检查目标位姿、近似单位四元数、置信度、线/角速度和稳定时长；接着要求 executor 确认相同 target ID 已 held 才开放 cube inspection/turn。持有期间持续校验稳定报告和目标身份。面片观察引用在求解步骤间保持唯一，重抓后重放旧面片帧会进入恢复。每个 `RuntimeStep` 记录 task/sequence、observation ref 和 runtime wall-clock duration。以上是 mock schema gate，尚无实体 tracking/grasp skill adapter。
 - `cube_kinematics.py` 提供 canonical URFDLB facelet 的逻辑/运动学状态后端，可逐个应用 solver move 并回放到 solved。它用于验证状态转移和 runtime 合同，不表示 MuJoCo 接触层转动或真实机器人动作。

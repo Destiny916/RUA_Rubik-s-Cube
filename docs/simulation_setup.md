@@ -69,7 +69,7 @@ New-Item -ItemType Directory -Force $build | Out-Null
 ## 目前已验证的仿真能力
 
 - MuJoCo 模型可加载 58 个上游 URDF link，并输出 59 bodies、46 joints、32 个剩余 actuator 和 102 个 G2 自身几何体。51 个 URDF inertial 都通过主轴旋转对角化保留原 link 系惯性张量。场景另外添加桌面、魔方核心及 54 个贴纸。Ominipicker 的 swept-volume base hull 已替换为厂商 convex base mesh，并在左右手各 8 个活动手指 link 上加入对应厂商 convex mesh，总计新增 18 个碰撞几何体。
-- 初始夹爪主关节与 EVA-CLIENT G2 默认关节向量一致，取 `-0.785398 rad`。在固定版 Ominipicker URDF/mesh 的 MuJoCo 静态几何查询中，该角度为张开位，`0 rad` 接近闭合位。场景运行器使用此张开初始值，避免机器人在魔方桌面场景开始时闭爪。该关节值校准只定义开合姿态，不表示夹持动作已经验证。
+- 场景运行器把夹爪主关节初值设为 `-0.785398 rad`，接近固定版 EVA-CLIENT G2 初始向量的 `-0.785 rad`。将该值代入上游 mimic 比率时，厂商网格的指间距离大于 `0 rad` 时的距离。MuJoCo 中同时应用 mimic 比率和球铰闭环时，张开位置的球铰连接点相差约 35–39 mm。
 - 转换脚本把 `package://g2_description/meshes/...` 安全解析到上游 `meshes/` 目录，将空 material name 规范化，使用上游 14 个 mimic 比例创建 joint equality，使用 4 个自定义闭环关节创建 connect equality，并移除 mimic joints 上的独立 actuator。
 - 底盘固定。双臂使用 EVA-CLIENT 发布的初始关节姿态。只针对预抓取位置做过位置 IK 与碰撞抽样检查，当前默认魔方范围限制为 x=0.76–0.87 m、y=−0.10–0.10 m。夹爪现在有逐 link convex 碰撞体，但仍未通过抓取测试。在一组覆盖该桌面区域的固定腕部方向/目标中心静态探测中，未找到同时满足张开时无碰撞、闭合时内外指均接触魔方且基座/腕相机无穿透的姿态；探测候选中仍出现基座与魔方约 38–41 mm 穿透。该探测使用位置型 DLS IK，不是可达性证书，也没有闭合抬升保持。因此当前碰撞几何只提供更真实的接触查询条件，不证明可夹持。当前场景运行器在每个物理步将机器人关节保持在初始姿态，魔方目标运动由可复现的有界轨迹生成，随后由 MuJoCo 接触和桌面摩擦完成静止阶段。
 - 在 G2 初始姿态下根据魔方工位中心配置腕部相机外参初值，渲染 640×480 RGB 和 depth。场景运行器输出目标物体模拟位姿和用于回放对照的真值静止判定。
@@ -82,7 +82,13 @@ New-Item -ItemType Directory -Force $build | Out-Null
 - WSL 使用固定 wrist-camera mounts，在空中固定中心位置渲染 AgiBot G2 仿真模型的全部 24 种离散朝向。10 个朝向解出 partial facelets，离线并集为 53/54 格且没有观测分歧，包含五个完整面和 L 面的 8/9 格。将整个 L 面遮为未知后调用 `infer_missing_face`，得到唯一状态并精确匹配场景 scramble。`solve_facelets` 返回 22 步，回放结果为 solved。这是离线姿态扫描与后处理，未执行机器人运动、抓取或 runtime accumulation。
 - WSL MuJoCo 4.1.0 EGL G2 转换 smoke 加载 59 bodies、46 joints、32 actuators 和 102 个 G2 geometries，并能渲染左右腕部 RGB-D。完整 G2 stationary scene 渲染 640×480 RGB/depth 且报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次 observation 后报告 `stable_at_end: true`。运行器保持机器人关节在初始姿态。
 - Fixture 从 MuJoCo body pose 导出状态面片用于仿真 oracle；这不是相机 observation。伺服达到目标角度前若超出步数上限，fixture 会尝试将 carrier 回零后重新锚定。回滚失败，或转动后的 cubie/贴纸/facelet 状态与预测值不一致时，标记 `requires_reset`，阻止继续动作和 canonical 状态查询，直到调用 `reset()`。
-- 完整项目测试在 Windows 和 WSL 分别为 `247 passed`。两端各报告两条既有 `urdf2mjcf` Pydantic deprecation warnings。对应 decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`。
+- 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL 全量测试均为 253 passed，两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
+
+## EVA G2 协议回环测试
+
+在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
+
+`EVAZMQClient` 从观测端点读取 `left_arm`、`right_arm`、`head` 和 `body`，按 8、8、3、5 的顺序拼接关节位置。`top_head`、`hand_left` 与 `hand_right` 图像输出为 RGB。EVA G2 的 GDK 节点提供彩色图像，腕部深度需由其他来源提供。动作端点使用 ZMQ PUB，每次调用发送一个 `target="real"` 的关节位置目标。应用状态需根据后续观测确认。当前验证范围为 Windows 与 WSL 回环，EVA fake node、GDK 节点和 RUA 技能执行器的集成仍待验证。
 
 ## 物理和感知限制
 

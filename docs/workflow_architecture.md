@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**状态：** 实施中。魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、稳定跟踪/抓持门控的 mock executor coordinator 和独立 hinge/carrier 层转/RGB-D fixture 已实现；Windows 与 WSL 的完整测试均为 247 passed。
+**状态：** 实施中。已实现魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、mock 技能调度、独立层转夹具及 EVA G2 ZMQ 传输。Windows 与 WSL 全量测试均为 253 passed。
 
 ## 已验证能力与当前边界
 

@@ -71,14 +71,15 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 ### P1：机器人模型与仿真最小闭环
 
 - `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、102 个机器人 geoms 和 18 个 equality constraints。转换脚本替换 Ominipicker swept-hull collision，加入左右手 base 与各 8 个活动指节 convex collision。URDF 惯性主轴对角化精确保留 link 系惯性张量；完整 URDF 规范化入口测试通过。
-- G2 仿真起始夹爪主关节设置为 `-0.785398 rad` 张开位，与固定版 EVA-CLIENT G2 初始关节向量及 MuJoCo 厂商网格几何查询一致。`0 rad` 为接近闭合位。该修正确保仿真进场从张开姿态开始，不等于 grasp/lift 接触验证。
+- G2 仿真初始夹爪主关节设在 `-0.785398 rad`。将此值代入上游 mimic 比率时，厂商网格显示指间距离增大，但球铰约束两端仍相差约 35–39 mm。夹爪整套动力学约束和接触抓取仍需验证。
+- 新增可选 EVA G2 ZMQ 客户端，读取 `WireObservation` 中的 24 维关节位置及三路彩色图像，并将一个 24 维关节位置目标编码为 `WireAction`。Windows 与 WSL 的本机回环测试覆盖新帧获取、跳过无效帧、拒收重复时间戳、BGR 转 RGB 和关节目标校验。EVA fake node、GDK 节点与 `CubeTaskRuntime` 执行器的集成仍待验证。
 - `convert_g2_to_mjcf.py` 已在左右腕 link 添加 RGB-D 相机，固定姿态 smoke test 及场景运行器均能输出 640×480 RGB 与深度帧。相机目前依据初始姿态瞄准桌面工位中心，外参是假设值，需用实测安装位姿和图像检查校准。
 - 基于位置 IK 和 MuJoCo 几何检查，双臂分别能从当前初始姿态将末端中心移到魔方侧面预抓取偏移约 90 mm、目标高度 0.78–0.82 m，魔方中心 x≤0.87 m 的抽样工作区内，位置误差 <0.5 mm 且该初始预抓取对测试无碰撞。x=0.90 m 边缘位开始出现碰撞/可达性边界，默认随机 X 范围因此收紧到 0.76–0.87 m。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 穿透；更换逐 link convex 碰撞网格后的桌面扫描仍未找到有效 pinch pose，候选有约 38–41 mm 基座穿透，故实际抓取、双臂协同、90 度转面和更大 y 范围尚未验证。
 - `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景并执行两种 seed 场景。场景目标运动由真值轨迹驱动；视觉跟踪/解码则从 RGB-D 帧独立检测。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
 - `cube_vision.py` 已从仿真 RGB-D 帧检测彩色贴纸组件并跟踪世界系表面参考点。`cube_facelets_vision.py` 接收调用方同步的左、右腕部 RGB-D 视图，每次最多两路，并输出方向规范化的部分 URFDLB facelets。只有唯一且两两一致、中心位置在 `cube_size / 6` 范围内的面中心候选会被接受；并列歧义返回 `needs_reorient`。Decoder 实现提交为 `a1428c8baf8b58242f9e237445c6eedf98085391`，测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
 - 对固定版本 G2 模型的探索性腕部相机渲染中，seed 1、3、41 得到有效 partial facelets，分别含 17、25、26 个已知格且对照真值无 oracle mismatch。seed 0、8 因中心共识有歧义而安全返回 `needs_reorient`。这些是仿真图像结果，不是实体腕部相机或机器人测试。
 - 完整 G2 stationary 场景在 WSL MuJoCo 4.1.0 EGL 渲染出 640×480 RGB/depth，并报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次观察后报告 `stable_at_end: true`。机器人关节在该运行器中保持初始姿态。
-- 完整项目测试在 Windows 和 WSL Ubuntu 24.04.5 / Python 3.12.3 均为 247 passed。两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL Ubuntu 24.04.5 全量测试均为 253 passed，两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
 - 将 G2 移动底盘停靠并固定在桌面工位，以隔离导航因素。预抓取位置 IK 在抽样工作区已验证，实际夹持、支撑、转面和补拍姿势还需解决夹爪底座碰撞再测试。只有未来改用 G1 双足对照时，才需要锁定下肢或评估稳定站姿。
 - 参考 `reBot_RS_Camera-Follow` 的 RGB-D 采样、目标三维滤波、相机运动补偿、视觉伺服和桌面保护结构。将手掌识别替换为魔方检测和位姿追踪，并新增独立的魔方静止许可。
 - 两种初始化模式均已验证贴纸簇视觉检测、RGB-D 表面点投影和运动中不误报稳定。当前 tracker 以线速度和 RGB 外观变化 proxy 开放/重置稳定窗口，不估计完整角速度或魔方四元数。RGB-D 相机运动补偿和相机丢帧处理仍需接入实测关节反馈验证。

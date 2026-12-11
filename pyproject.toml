@@ -9,13 +9,25 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["rubik_state", "rubik_solver_adapter", "rubik_partial", "rua_planner", "rua_runtime", "cube_kinematics", "cube_pose", "cube_vision", "cube_facelets_vision"]
+py-modules = [
+    "rubik_state",
+    "rubik_solver_adapter",
+    "rubik_partial",
+    "rua_planner",
+    "rua_runtime",
+    "cube_kinematics",
+    "cube_pose",
+    "cube_vision",
+    "cube_facelets_vision",
+    "eva_zmq_transport",
+]
 packages = ["scripts"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
 vision = ["numpy>=1.24", "opencv-python-headless>=4.10"]
 simulation = ["mujoco==4.1.0", "urdf2mjcf==0.2.39", "Pillow>=10", "numpy>=1.24", "opencv-python-headless>=4.10"]
+eva-transport = ["msgpack>=1.0.5", "pyzmq>=25.0.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
