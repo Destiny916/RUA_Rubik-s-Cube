@@ -3,6 +3,7 @@ import pytest
 
 from cube_kinematics import KinematicCube
 from cube_pose import KinematicCubieCube
+from cube_facelets_vision import RGBDFaceletDecoder
 from scripts.layered_cube_mjcf import LayeredCubeSimulator
 from rubik_solver_adapter import solve_facelets
 from rubik_state import SOLVED_FACELETS, prepare_scramble
@@ -182,6 +183,47 @@ def test_mujoco_fixture_replays_seeded_scramble_and_solver_moves():
         assert simulator.turn(move).success
 
     assert simulator.facelets_from_simulator_state() == SOLVED_FACELETS
+
+
+def test_post_turn_rgbd_frame_decodes_facelets_from_camera_image():
+    simulator = LayeredCubeSimulator()
+    expected_facelets = KinematicCube.solved().apply_move("R").facelets
+    simulator.turn("R")
+    observation = simulator.render_rgbd()
+
+    result = RGBDFaceletDecoder().decode(
+        observation.rgb,
+        observation.depth_m,
+        fovy_rad=observation.fovy_rad,
+        camera_position_world=observation.camera_position_world,
+        camera_rotation_world=observation.camera_rotation_world,
+    )
+
+    assert result.status == "partial_faces", result.reason
+    assert result.partial_facelets is not None
+    visible = [index for index, sticker in enumerate(result.partial_facelets) if sticker != "?"]
+    assert visible
+    assert all(result.partial_facelets[index] == expected_facelets[index] for index in visible)
+    assert any(
+        result.partial_facelets[index] != SOLVED_FACELETS[index]
+        for index in visible
+    )
+
+
+def test_overhead_rgbd_view_fails_safe_when_only_one_face_is_visible():
+    simulator = LayeredCubeSimulator()
+    observation = simulator.render_rgbd(camera_name="cube_camera_overhead")
+
+    result = RGBDFaceletDecoder().decode(
+        observation.rgb,
+        observation.depth_m,
+        fovy_rad=observation.fovy_rad,
+        camera_position_world=observation.camera_position_world,
+        camera_rotation_world=observation.camera_rotation_world,
+    )
+
+    assert result.status == "needs_reorient"
+    assert result.partial_facelets is None
 
 
 def test_generated_scene_contains_six_hinged_face_carriers_and_26_cubies():

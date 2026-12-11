@@ -58,6 +58,17 @@ class LayerTurnReport:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class RGBDObservation:
+    """Rendered camera data/calibration, independent of state oracles."""
+
+    rgb: np.ndarray
+    depth_m: np.ndarray
+    fovy_rad: float
+    camera_position_world: tuple[float, float, float]
+    camera_rotation_world: np.ndarray
+
+
 def _cubie_name(identity: Vector3) -> str:
     return "cubie_" + "_".join(f"{'p' if value >= 0 else 'n'}{abs(value)}" for value in identity)
 
@@ -70,6 +81,24 @@ def _identity_coordinates() -> tuple[Vector3, ...]:
         for z in (-1, 0, 1)
         if (x, y, z) != (0, 0, 0)
     )
+
+
+def _camera_quaternion(
+    position: tuple[float, float, float],
+    target: tuple[float, float, float],
+) -> tuple[float, float, float, float]:
+    position_array = np.asarray(position, dtype=np.float64)
+    forward = np.asarray(target, dtype=np.float64) - position_array
+    forward /= np.linalg.norm(forward)
+    up_reference = np.asarray((0.0, 1.0, 0.0) if abs(forward[2]) > 0.95 else (0.0, 0.0, 1.0))
+    right = np.cross(forward, up_reference)
+    right /= np.linalg.norm(right)
+    backward = -forward
+    up = np.cross(backward, right)
+    rotation = np.column_stack((right, up, backward))
+    quaternion = np.empty(4, dtype=np.float64)
+    mujoco.mju_mat2Quat(quaternion, rotation.reshape(-1))
+    return tuple(float(value) for value in quaternion)
 
 
 def build_layered_cube_mjcf() -> str:
@@ -112,6 +141,33 @@ def build_layered_cube_mjcf() -> str:
     ET.SubElement(assets, "material", {"name": "cubie_core", "rgba": "0.04 0.04 0.045 1"})
 
     worldbody = ET.SubElement(root, "worldbody")
+    ET.SubElement(
+        worldbody,
+        "light",
+        {
+            "name": "cube_observation_light",
+            "pos": "-0.2 -0.25 0.35",
+            "dir": "0.35 0.45 -1",
+            "directional": "true",
+            "diffuse": "0.9 0.9 0.9",
+        },
+    )
+    camera_specs = {
+        "cube_camera_oblique": (-0.16, -0.16, 0.22),
+        "cube_camera_overhead": (0.0, 0.0, 0.18),
+    }
+    for camera_name, position in camera_specs.items():
+        quaternion = _camera_quaternion(position, (0.0, 0.0, 0.0))
+        ET.SubElement(
+            worldbody,
+            "camera",
+            {
+                "name": camera_name,
+                "pos": " ".join(f"{value:.8f}" for value in position),
+                "quat": " ".join(f"{value:.9f}" for value in quaternion),
+                "fovy": "70",
+            },
+        )
     anchor = ET.SubElement(worldbody, "body", {"name": "cube_fixture_anchor", "pos": "0 0 0"})
     ET.SubElement(
         anchor,
@@ -478,6 +534,41 @@ class LayeredCubeSimulator:
             for identity, body_id in self._body_ids.items()
         }
 
+    def render_rgbd(
+        self,
+        *,
+        camera_name: str = "cube_camera_oblique",
+        width: int = 640,
+        height: int = 480,
+    ) -> RGBDObservation:
+        """Render RGB and depth from a declared MuJoCo camera.
+
+        Returned pixels can be passed to :class:`RGBDFaceletDecoder`. They are
+        rendered observations, separate from `facelets_from_simulator_state`.
+        """
+        if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+            raise ValueError("render width and height must be positive integers")
+        camera_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name)
+        if camera_id < 0:
+            raise ValueError(f"unknown MuJoCo camera: {camera_name}")
+        mujoco.mj_forward(self.model, self.data)
+        renderer = mujoco.Renderer(self.model, height=height, width=width)
+        try:
+            renderer.update_scene(self.data, camera=camera_name)
+            rgb = renderer.render().copy()
+            renderer.enable_depth_rendering()
+            depth_m = renderer.render().copy()
+            renderer.disable_depth_rendering()
+        finally:
+            renderer.close()
+        return RGBDObservation(
+            rgb=rgb,
+            depth_m=depth_m,
+            fovy_rad=float(np.deg2rad(self.model.cam_fovy[camera_id])),
+            camera_position_world=tuple(float(value) for value in self.data.cam_xpos[camera_id]),
+            camera_rotation_world=self.data.cam_xmat[camera_id].reshape(3, 3).copy(),
+        )
+
     def cubie_positions(self) -> dict[Vector3, Vector3]:
         self._ensure_valid_pose()
         poses = self.body_poses()
@@ -627,4 +718,9 @@ def _face_grid_cell(face: str, position: Vector3) -> tuple[int, int]:
     return row, column
 
 
-__all__ = ["LayerTurnReport", "LayeredCubeSimulator", "build_layered_cube_mjcf"]
+__all__ = [
+    "LayerTurnReport",
+    "LayeredCubeSimulator",
+    "RGBDObservation",
+    "build_layered_cube_mjcf",
+]
