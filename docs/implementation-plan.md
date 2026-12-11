@@ -71,6 +71,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 ### P1：机器人模型与仿真最小闭环
 
 - `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、102 个机器人 geoms 和 18 个 equality constraints。转换脚本替换 Ominipicker swept-hull collision，加入左右手 base 与各 8 个活动指节 convex collision。URDF 惯性主轴对角化精确保留 link 系惯性张量；完整 URDF 规范化入口测试通过。
+- G2 仿真起始夹爪主关节设置为 `-0.785398 rad` 张开位，与固定版 EVA-CLIENT G2 初始关节向量及 MuJoCo 厂商网格几何查询一致。`0 rad` 为接近闭合位。该修正确保仿真进场从张开姿态开始，不等于 grasp/lift 接触验证。
 - `convert_g2_to_mjcf.py` 已在左右腕 link 添加 RGB-D 相机，固定姿态 smoke test 及场景运行器均能输出 640×480 RGB 与深度帧。相机目前依据初始姿态瞄准桌面工位中心，外参是假设值，需用实测安装位姿和图像检查校准。
 - 基于位置 IK 和 MuJoCo 几何检查，双臂分别能从当前初始姿态将末端中心移到魔方侧面预抓取偏移约 90 mm、目标高度 0.78–0.82 m，魔方中心 x≤0.87 m 的抽样工作区内，位置误差 <0.5 mm 且该初始预抓取对测试无碰撞。x=0.90 m 边缘位开始出现碰撞/可达性边界，默认随机 X 范围因此收紧到 0.76–0.87 m。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 穿透；更换逐 link convex 碰撞网格后的桌面扫描仍未找到有效 pinch pose，候选有约 38–41 mm 基座穿透，故实际抓取、双臂协同、90 度转面和更大 y 范围尚未验证。
 - `scripts/create_mujoco_scene.py` 与 `scripts/run_mujoco_scenario.py` 已构建带 54 色贴纸的桌面场景并执行两种 seed 场景。场景目标运动由真值轨迹驱动；视觉跟踪/解码则从 RGB-D 帧独立检测。场景命令和限制见 [G2 MuJoCo 仿真说明](simulation_setup.md)。
