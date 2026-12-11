@@ -7,7 +7,7 @@ from PIL import Image
 
 from cube_vision import RGBDCubeDetector, StableCubeTracker
 from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
-from scripts.create_mujoco_scene import create_scene
+from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
 from scripts.run_mujoco_scenario import run_scenario
 
 
@@ -52,7 +52,7 @@ def test_scene_generation_is_seeded_legal_and_loadable(tmp_path):
         mode="stationary_random",
         seed=1234,
         table_center=(0.9, 0.0, 0.69),
-        cube_region=(0.76, 1.05, -0.18, 0.18),
+        cube_region=DEFAULT_CUBE_REGION,
     )
     second = create_scene(
         robot,
@@ -60,7 +60,7 @@ def test_scene_generation_is_seeded_legal_and_loadable(tmp_path):
         mode="stationary_random",
         seed=1234,
         table_center=(0.9, 0.0, 0.69),
-        cube_region=(0.76, 1.05, -0.18, 0.18),
+        cube_region=DEFAULT_CUBE_REGION,
     )
 
     assert first["facelets_urfdlb"] == second["facelets_urfdlb"]
@@ -121,7 +121,7 @@ def test_scenario_reaches_stability_with_rgbd_frames(tmp_path, mode, move_durati
         mode=mode,
         seed=7,
         table_center=(0.9, 0.0, 0.69),
-        cube_region=(0.76, 1.05, -0.18, 0.18),
+        cube_region=DEFAULT_CUBE_REGION,
     )
 
     output = tmp_path / "observations"
@@ -155,7 +155,7 @@ def test_detector_finds_cube_in_rendered_mujoco_rgbd_stream(tmp_path, mode, move
         mode=mode,
         seed=41,
         table_center=(0.9, 0.0, 0.69),
-        cube_region=(0.76, 1.05, -0.18, 0.18),
+        cube_region=DEFAULT_CUBE_REGION,
     )
     output = tmp_path / "rendered_observations"
     run_scenario(

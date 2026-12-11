@@ -85,10 +85,10 @@ New-Item -ItemType Directory -Force $build | Out-Null
 
 ## 物理和感知限制
 
-项目转换脚本对 URDF 对称惯性张量执行本征分解，并将主轴方向合成惯性 origin 姿态，保持质心位置与 link 坐标系下的完整张量。原始 51 个 G2 link 张量在转换后均符合正定与物理转动惯量三角不等式，专项数值保真测试通过。该验证仍不构成夹爪力学精度或物理抓取可靠性验证。
+项目转换脚本对 URDF 对称惯性张量执行本征分解，并将主轴方向合成惯性 origin 姿态，保持质心位置与 link 坐标系下的完整张量。原始 51 个 G2 link 张量在转换后均符合正定与物理转动惯量三角不等式，专项数值保真测试通过。专项测试还通过 `_normalize_urdf` 完整入口验证非对角张量保真及 COM 不变。该验证仍不构成夹爪力学精度或物理抓取可靠性验证。
 
 自定义闭环和 mimic equality 已写进转换结果，但尚未做夹爪开合误差、接触力、滑移、抓取保持、双臂碰撞或 90 度层转的动力学测试。RGB-D 相机外参以 G2 初始姿态和假设工位中心自动瞄准，仍须用腕部 RGB 相机实际标定值替换和复核。
 
 G2 桌面场景的机械臂关节保持初始姿态，场景魔方仍是单刚体，不能通过该场景的接触物理执行 `rotate_face`。独立 `LayeredCubeSimulator` 以世界锚定 fixture 实现伺服 hinge/carrier 层转，模拟 turn 完成后从 body pose 读回状态；它没有机器人、夹爪或相机，不能证明真实接触操作。Ominipicker 新增的 18 个逐 link convex 碰撞几何体已通过转换加载与结构测试，但上述桌面区域探测没有得到可用的张开进场、双指夹持组合，尚无抬升保持证据。视觉 tracker 输出可见贴纸簇参考点，它不等于魔方几何中心。静止许可检查该点速度和 RGB 外观变化，外观变化只是朝向运动 proxy，不是角速度估计。facelet decoder 和 mock runtime 已在模拟数据上验证部分 facelet 输出、合并与逐步逻辑状态核对，但真实相机颜色/外参泛化、手臂运动补偿、物理重定向后的观测融合和实体 runtime 相机读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。
 
-`rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点，现有侧向接触姿态有约 18–24 mm 夹爪基座穿透，没有验证真实接触、夹持或滑移。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。
+`rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 夹爪基座穿透；更换逐 link convex 碰撞网格后的桌面扫描仍无有效 pinch pose，探测候选出现约 38–41 mm 基座穿透。位置型 DLS 探测不是可达性证书，且没有闭合抬升保持测试。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。惯性专项测试直接运行 `_normalize_urdf`，确认非对角 URDF 张量在 URDF 规范化后保持 link 系张量不变、COM 位置不变，并输出主轴对角张量。

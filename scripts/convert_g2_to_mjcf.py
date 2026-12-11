@@ -25,6 +25,85 @@ from urdf2mjcf.model import ConversionMetadata
 from urdf2mjcf import run as convert_urdf_to_mjcf
 
 
+def _diagonalize_urdf_inertials(robot_or_link: ET.Element) -> None:
+    """Rewrite URDF inertias in principal axes without moving their COMs.
+
+    URDF inertia components are expressed in the frame defined by the
+    inertial origin. Eigenvectors of the symmetric inertia matrix define a
+    principal frame. Composing that rotation with the existing inertial-origin
+    rotation preserves the full tensor in link coordinates while allowing
+    urdf2mjcf to emit valid diagonal MJCF inertias.
+    """
+    links = [robot_or_link] if robot_or_link.tag == "link" else robot_or_link.findall(".//link")
+    for link in links:
+        inertial = link.find("inertial")
+        if inertial is None:
+            continue
+        link_name = link.attrib.get("name", "<unnamed>")
+        mass_element = inertial.find("mass")
+        inertia_element = inertial.find("inertia")
+        if mass_element is None or inertia_element is None:
+            raise ValueError(f"link '{link_name}' has incomplete mass or inertia data")
+
+        try:
+            mass = float(mass_element.attrib["value"])
+            tensor_attributes = inertia_element.attrib
+            inertia = np.array(
+                [
+                    [float(tensor_attributes[key]) for key in ("ixx", "ixy", "ixz")],
+                    [float(tensor_attributes[key]) for key in ("ixy", "iyy", "iyz")],
+                    [float(tensor_attributes[key]) for key in ("ixz", "iyz", "izz")],
+                ],
+                dtype=np.float64,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"link '{link_name}' has invalid inertia components") from exc
+        if not np.isfinite(mass) or mass <= 0:
+            raise ValueError(f"link '{link_name}' has nonphysical inertia mass")
+        if not np.all(np.isfinite(inertia)):
+            raise ValueError(f"link '{link_name}' has nonfinite inertia components")
+
+        eigenvalues, eigenvectors = np.linalg.eigh(inertia)
+        if eigenvalues[0] <= 0:
+            raise ValueError(f"link '{link_name}' inertia must be positive definite")
+        triangle_tolerance = 1e-10 * float(eigenvalues[-1])
+        if eigenvalues[0] + eigenvalues[1] + triangle_tolerance < eigenvalues[2]:
+            raise ValueError(f"link '{link_name}' inertia violates the physical moment triangle inequality")
+
+        origin = inertial.find("origin")
+        if origin is None:
+            origin = ET.Element("origin", {"xyz": "0 0 0", "rpy": "0 0 0"})
+            inertial.insert(0, origin)
+        xyz = origin.attrib.get("xyz", "0 0 0")
+        rpy_values = np.fromstring(origin.attrib.get("rpy", "0 0 0"), sep=" ", dtype=np.float64)
+        xyz_values = np.fromstring(xyz, sep=" ", dtype=np.float64)
+        if rpy_values.shape != (3,) or xyz_values.shape != (3,) or not np.all(np.isfinite(rpy_values)) or not np.all(
+            np.isfinite(xyz_values)
+        ):
+            raise ValueError(f"link '{link_name}' has an invalid inertial origin")
+
+        if np.all(inertia == np.diag(np.diag(inertia))):
+            continue
+
+        # Eigenvector signs do not affect the inertia tensor. Choose stable
+        # signs, then correct the handedness so the frame remains a rotation.
+        for column in range(3):
+            pivot = int(np.argmax(np.abs(eigenvectors[:, column])))
+            if eigenvectors[pivot, column] < 0:
+                eigenvectors[:, column] *= -1
+        if np.linalg.det(eigenvectors) < 0:
+            eigenvectors[:, -1] *= -1
+
+        old_rotation = Rotation.from_euler("xyz", rpy_values).as_matrix()
+        principal_rotation = old_rotation @ eigenvectors
+        principal_rpy = Rotation.from_matrix(principal_rotation).as_euler("xyz")
+        origin.attrib["rpy"] = " ".join(f"{value:.17g}" for value in principal_rpy)
+        for attribute, value in zip(("ixx", "iyy", "izz"), eigenvalues, strict=True):
+            inertia_element.attrib[attribute] = f"{value:.17g}"
+        for attribute in ("ixy", "ixz", "iyz"):
+            inertia_element.attrib[attribute] = "0"
+
+
 def _rpy_quaternion(rpy: str) -> str:
     roll, pitch, yaw = (float(value) for value in rpy.split())
     cr, sr = math.cos(roll / 2), math.sin(roll / 2)
@@ -58,6 +137,8 @@ def _normalize_urdf(source: Path, destination: Path) -> tuple[list[dict], list[d
     for material in root.findall(".//material"):
         if material.attrib.get("name") == "":
             material.attrib["name"] = "unnamed_material"
+
+    _diagonalize_urdf_inertials(root)
 
     mimic_constraints = []
     for joint in root.findall("joint"):

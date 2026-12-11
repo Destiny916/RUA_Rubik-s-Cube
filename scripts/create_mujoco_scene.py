@@ -20,6 +20,7 @@ STICKER_COLORS = {
     "L": "1.0 0.34 0.02 1",
     "B": "0.02 0.18 0.85 1",
 }
+DEFAULT_CUBE_REGION = (0.76, 0.87, -0.10, 0.10)
 
 
 def _add_stickered_cube(
@@ -201,7 +202,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("stationary_random", "motion_then_stop"), default="stationary_random")
     parser.add_argument("--seed", type=int, default=41)
     parser.add_argument("--table-center", nargs=3, type=float, default=(0.90, 0.0, 0.69))
-    parser.add_argument("--cube-region", nargs=4, type=float, default=(0.76, 1.05, -0.18, 0.18))
+    parser.add_argument("--cube-region", nargs=4, type=float, default=DEFAULT_CUBE_REGION)
     args = parser.parse_args()
     result = create_scene(
         args.robot_mjcf,

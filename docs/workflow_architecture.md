@@ -22,7 +22,7 @@
 - `scripts/layered_cube_mjcf.py` 是隔离的 MuJoCo 层转和相机 fixture。26 个 cubie 使用 freejoint，非选中层由 world-anchor weld 固定，选中 9 个 cubie 转接到对应 hinge carrier 并用 position servo 转动。完成后按当前世界位姿更新 weld 并恢复锚定。fixture 的 `render_rgbd()` 返回真正渲染的 RGB/depth、fovy 和相机位姿，可直接交给 `RGBDFaceletDecoder`。R 面转动后的斜视相机 partial result 中 27 个已知格均与预测逻辑状态匹配；overhead 单面视角安全返回 `needs_reorient`。状态面片 oracle 从 MuJoCo body pose 另行读取，不注入 decoder。Fixture 假设非选中 cubie 已由世界锚定，不包含双臂抓持、接触力学或 G2 场景连接。伺服未到位时尝试回滚，后置检查/读帧异常会要求 reset。
 - `rubik_partial.py` 五面补全已接入 mock RUA task runtime。上述 24 朝向 sweep 仍是离线后处理，没有调用 runtime 累积流程。G2 桌面场景中的魔方仍是单刚体，不能由该场景接触动力学转动单独一层。隔离 fixture 仅验证已锚定 cube core 条件下的伺服层转。
 - 完整 G2 stationary 和 `motion_then_stop` 场景，以及 WSL MuJoCo EGL RGB-D 渲染已通过仿真验证。G2 关节在场景运行器中保持初始姿态。没有发现 G2 控制器或腕部相机硬件，没有进行真实机器人测试。
-- 位置 IK 检查只覆盖预抓取位置。实际侧向接触处有约 18–24 mm 夹爪基座穿透，抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
+- 位置 IK 检查只覆盖预抓取位置。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 基座穿透；更换为逐 link convex 碰撞网格后，在桌面工作区扫描仍未找到可用的张开进场/闭合双指夹持组合，候选姿态出现约 38–41 mm 基座穿透。抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
 
 下文的请求/结果循环、技能清单和状态机描述完整目标架构。`rua_runtime.py` 提供从 mock stable-track/grasp gate 到 solver move/release 的单技能状态协调，尚未连接真实 RGB-D acquisition、相机标定/运动补偿、G2 低层运动或物理抓取 executor。
 
