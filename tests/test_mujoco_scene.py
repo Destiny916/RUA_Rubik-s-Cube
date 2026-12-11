@@ -1,0 +1,208 @@
+import json
+
+import mujoco
+import numpy as np
+import pytest
+from PIL import Image
+
+from cube_vision import RGBDCubeDetector, StableCubeTracker
+from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
+from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
+from scripts.run_mujoco_scenario import run_scenario
+
+
+def _minimal_robot_model(path):
+    joints = "".join(
+        f'<body name="joint_body_{index}"><joint name="{name}" type="hinge" axis="0 0 1" />'
+        '<geom type="sphere" size="0.002" /></body>'
+        for index, name in enumerate(INITIAL_JOINT_POSITIONS)
+    )
+    path.write_text(
+        f'''<mujoco model="toy_robot">
+  <compiler angle="radian" />
+  <asset />
+  <worldbody>
+    <light pos="0.9 0.5 2" dir="0 0 -1" directional="true" />
+    <body name="base_link">
+      <geom name="base" type="box" size="0.1 0.1 0.1" />
+      {joints}
+      <body name="gripper_l_camera_link" pos="0.5 0.4 1.0">
+        <camera name="wrist_left_rgbd" mode="fixed" pos="0 0 0" quat="0.7 0.1 -0.7 0.1" fovy="70" />
+      </body>
+      <body name="gripper_r_camera_link" pos="0.5 -0.4 1.0">
+        <camera name="wrist_right_rgbd" mode="fixed" pos="0 0 0" quat="0.7 -0.1 -0.7 -0.1" fovy="70" />
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+''',
+        encoding="utf-8",
+    )
+
+
+def test_scene_generation_is_seeded_legal_and_loadable(tmp_path):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    first_scene = tmp_path / "first.xml"
+    second_scene = tmp_path / "second.xml"
+
+    first = create_scene(
+        robot,
+        first_scene,
+        mode="stationary_random",
+        seed=1234,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=DEFAULT_CUBE_REGION,
+    )
+    second = create_scene(
+        robot,
+        second_scene,
+        mode="stationary_random",
+        seed=1234,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=DEFAULT_CUBE_REGION,
+    )
+
+    assert first["facelets_urfdlb"] == second["facelets_urfdlb"]
+    assert first["cube_initial_position_world_m"] == second["cube_initial_position_world_m"]
+    assert first["legal"]
+    model = mujoco.MjModel.from_xml_path(str(first_scene))
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "rubiks_cube") >= 0
+    assert sum(
+        (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom_id) or "").startswith("sticker_")
+        for geom_id in range(model.ngeom)
+    ) == 54
+    data = mujoco.MjData(model)
+    cube_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rubiks_cube_free")
+    data.qpos[model.jnt_qposadr[cube_joint] + 3 : model.jnt_qposadr[cube_joint] + 7] = (1, 0, 0, 0)
+    mujoco.mj_forward(model, data)
+    cube_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "rubiks_cube")
+    expected_normals = {
+        "U": (0, 0, 1),
+        "R": (0, -1, 0),
+        "F": (-1, 0, 0),
+        "D": (0, 0, -1),
+        "L": (0, 1, 0),
+        "B": (1, 0, 0),
+    }
+    for face, expected_normal in expected_normals.items():
+        geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"sticker_{face}_1_1")
+        actual_normal = data.geom_xmat[geom_id].reshape(3, 3)[:, 2]
+        np.testing.assert_allclose(actual_normal, expected_normal, atol=1e-6)
+        np.testing.assert_allclose(model.geom_size[geom_id], (0.0082, 0.0082, 0.00035), atol=1e-6)
+        displacement = data.geom_xpos[geom_id] - data.xpos[cube_body]
+        np.testing.assert_allclose(displacement / np.linalg.norm(displacement), expected_normal, atol=1e-5)
+    expected_corner_facelets = {
+        "sticker_U_2_2": (-0.0185, -0.0185, 0.027675),
+        "sticker_R_0_0": (-0.0185, -0.027675, 0.0185),
+        "sticker_F_0_2": (-0.027675, -0.0185, 0.0185),
+    }
+    for name, expected_position in expected_corner_facelets.items():
+        geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        np.testing.assert_allclose(
+            data.geom_xpos[geom_id] - data.xpos[cube_body],
+            expected_position,
+            atol=1e-6,
+        )
+    assert json.loads(first_scene.with_suffix(".json").read_text(encoding="utf-8"))["mode"] == "stationary_random"
+
+
+@pytest.mark.parametrize(
+    ("mode", "move_duration"),
+    (("stationary_random", 0.0), ("motion_then_stop", 0.6)),
+)
+def test_scenario_reaches_stability_with_rgbd_frames(tmp_path, mode, move_duration):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    scene = tmp_path / "scene.xml"
+    create_scene(
+        robot,
+        scene,
+        mode=mode,
+        seed=7,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=DEFAULT_CUBE_REGION,
+    )
+
+    output = tmp_path / "observations"
+    report = run_scenario(
+        scene,
+        output_dir=output,
+        move_duration=move_duration,
+        settle_duration=1.2,
+        observation_hz=5.0,
+    )
+
+    assert report["stable_at_end"]
+    assert report["image_shapes"]["wrist_left_rgbd"]["rgb"] == [480, 640, 3]
+    assert report["image_shapes"]["wrist_right_rgbd"]["depth"] == [480, 640]
+    assert list(output.glob("wrist_left_rgbd_*.png"))
+    assert list(output.glob("wrist_right_rgbd_*_depth.npy"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "move_duration"),
+    (("stationary_random", 0.0), ("motion_then_stop", 0.6)),
+)
+def test_detector_finds_cube_in_rendered_mujoco_rgbd_stream(tmp_path, mode, move_duration):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    _aim_cameras_at_target(robot, (0.9, 0.0, 0.78))
+    scene = tmp_path / "scene.xml"
+    create_scene(
+        robot,
+        scene,
+        mode=mode,
+        seed=41,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=DEFAULT_CUBE_REGION,
+    )
+    output = tmp_path / "rendered_observations"
+    run_scenario(
+        scene,
+        output_dir=output,
+        move_duration=move_duration,
+        settle_duration=1.2,
+        observation_hz=5.0,
+    )
+
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    _set_initial_joint_positions(model, data)
+    mujoco.mj_forward(model, data)
+    camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, "wrist_left_rgbd")
+    detector = RGBDCubeDetector()
+    tracker = StableCubeTracker(stable_window_s=0.8, minimum_frames=5)
+
+    reports = []
+    detections = []
+    frames = sorted(output.glob("wrist_left_rgbd_*.png"))
+    for path in frames:
+        timestamp = float(path.stem.rsplit("_", 1)[1])
+        rgb = np.asarray(Image.open(path))
+        depth = np.load(path.with_name(path.stem + "_depth.npy"))
+        detection = detector.detect(
+            rgb,
+            depth,
+            fovy_rad=np.deg2rad(model.cam_fovy[camera_id]),
+            camera_position_world=tuple(data.cam_xpos[camera_id]),
+            camera_rotation_world=data.cam_xmat[camera_id].reshape(3, 3),
+        )
+        assert detection is not None
+        assert detection.confidence > 0.1
+        detections.append((timestamp, detection.pixel_center, detection.depth_m, detection.confidence))
+        reports.append(tracker.update(timestamp, detection))
+
+    assert reports[-1].status == "stable", (
+        [
+            (report.status, report.linear_speed_m_s, report.appearance_change, report.stable_duration_s)
+            for report in reports
+        ],
+        detections,
+    )
+    if mode == "motion_then_stop":
+        assert not any(
+            report.status == "stable" and detection[0] <= move_duration
+            for report, detection in zip(reports, detections, strict=True)
+        )
+    assert reports[-1].track_point_world_m is not None
