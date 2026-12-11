@@ -104,10 +104,86 @@ def _joint_index(root: ET.Element) -> set[str]:
     return {joint.attrib["name"] for joint in root.findall(".//joint[@name]")}
 
 
+def _add_gripper_collision_geoms(root: ET.Element, mesh_root: Path) -> int:
+    """Install separate vendor convex geoms on the G2 gripper links.
+
+    The upstream Ominipicker URDF provides a swept-volume collision hull on
+    each gripper base and no collisions on the articulated finger links. A
+    swept volume includes the space traversed while opening/closing and blocks
+    objects between the fingers. Replace it with the base convex mesh and add
+    the pinned vendor convex mesh for each moving finger segment.
+    """
+    assets = root.find("asset")
+    if assets is None:
+        raise ValueError("converted G2 MJCF has no asset section")
+    bodies = _body_index(root)
+    expected_bodies = []
+    for side in ("l", "r"):
+        expected_bodies.append(f"gripper_{side}_base_link")
+        expected_bodies.extend(
+            f"gripper_{side}_{finger}_link{segment}"
+            for finger in ("inner", "outer")
+            for segment in range(1, 5)
+        )
+    missing_bodies = [name for name in expected_bodies if name not in bodies]
+    if missing_bodies:
+        raise ValueError(f"converted G2 gripper bodies are missing: {missing_bodies}")
+
+    mesh_directory = (mesh_root / "effector" / "ominipicker" / "convex").resolve()
+    collision_geometries = []
+    for side in ("l", "r"):
+        base_body_name = f"gripper_{side}_base_link"
+        collision_geometries.append(
+            (base_body_name, "base_link", f"{base_body_name}_collision")
+        )
+        for finger in ("inner", "outer"):
+            for segment in range(1, 5):
+                body_name = f"gripper_{side}_{finger}_link{segment}"
+                collision_geometries.append((body_name, f"{finger}_link{segment}", f"{body_name}_collision"))
+
+    for body_name, asset_stem, geom_name in collision_geometries:
+        body = bodies[body_name]
+        for geom in list(body.findall("geom")):
+            if geom.attrib.get("name") == geom_name:
+                body.remove(geom)
+        mesh_path = (mesh_directory / f"{asset_stem}.STL").resolve()
+        if not mesh_path.is_relative_to(mesh_directory) or not mesh_path.is_file():
+            raise ValueError(f"missing or invalid Ominipicker convex mesh: {mesh_path}")
+
+        mesh_name = f"{body_name}_collision_mesh"
+        existing_asset = assets.find(f"mesh[@name='{mesh_name}']")
+        if existing_asset is None:
+            ET.SubElement(assets, "mesh", {"name": mesh_name, "file": str(mesh_path)})
+        elif Path(existing_asset.attrib.get("file", "")).resolve() != mesh_path:
+            raise ValueError(f"mesh asset name collision for {mesh_name}")
+        ET.SubElement(
+            body,
+            "geom",
+            {
+                "name": geom_name,
+                "pos": "0 0 0",
+                "quat": "1 0 0 0",
+                "type": "mesh",
+                "mesh": mesh_name,
+                "class": "collision",
+            },
+        )
+
+    geom_meshes = {
+        geom.attrib.get("mesh")
+        for geom in root.findall(".//geom[@mesh]")
+    }
+    for asset in list(assets.findall("mesh")):
+        if "swept_hull" in asset.attrib.get("file", "") and asset.attrib.get("name") not in geom_meshes:
+            assets.remove(asset)
+    return len(collision_geometries)
+
+
 def _add_constraints(
     mjcf_path: Path,
     mimic_constraints: list[dict],
     loop_constraints: list[dict],
+    mesh_root: Path,
     camera_offset: tuple[float, float, float],
 ) -> dict:
     tree = ET.parse(mjcf_path)
@@ -117,6 +193,8 @@ def _add_constraints(
     equality = root.find("equality")
     if equality is None:
         equality = ET.SubElement(root, "equality")
+
+    gripper_collision_geometries = _add_gripper_collision_geoms(root, mesh_root)
 
     for constraint in mimic_constraints:
         if constraint["joint"] not in joints or constraint["source"] not in joints:
@@ -179,6 +257,7 @@ def _add_constraints(
     return {
         "mimic_constraints": len(mimic_constraints),
         "loop_constraints": len(loop_constraints),
+        "gripper_collision_geometries": gripper_collision_geometries,
         "wrist_cameras": camera_names,
     }
 
@@ -293,7 +372,7 @@ def convert(
         mimic, loops = _normalize_urdf(source, normalized)
         metadata = ConversionMetadata(freejoint=False, floating_base=False, cameras=[])
         convert_urdf_to_mjcf(normalized, output, metadata=metadata)
-    report = _add_constraints(output, mimic, loops, camera_offset)
+    report = _add_constraints(output, mimic, loops, source.parent.parent / "meshes", camera_offset)
     if report["mimic_constraints"] != 14 or report["loop_constraints"] != 4:
         raise ValueError(
             "unexpected G2 Ominipicker constraint inventory. "
