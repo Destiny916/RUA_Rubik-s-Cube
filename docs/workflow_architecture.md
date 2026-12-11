@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**状态：** 实施中。魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码和使用 mock executor 的单技能 runtime coordinator 已实现；Windows 与 WSL 的完整测试均为 96 passed。
+**状态：** 实施中。魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、mock executor 单技能 coordinator 和独立 hinge/carrier 层转 fixture 已实现；Windows 与 WSL 的完整测试均为 227 passed。
 
 ## 已验证能力与当前边界
 
@@ -16,7 +16,8 @@
 - `rua_runtime.py` 已把 canonical RGB-D decoder result 的跨观察 facelet 累积、冲突拒绝、唯一五面补全、确定性求解、单步技能规划与 mock executor 反馈接在一起。每步只执行一个注册技能。旋转调用必须匹配 solver 队列首步，executor 必须返回 `move_applied`、同一 move 和 post-turn facelet observation。runtime 按预期 move 从当前完整状态预测下一状态，并逐格比对新观测中所有已知格，同时要求至少观测到一个预测颜色有变化的位置，避免沿用转动前的未变化单格证据。缺观测、无变化位置证据、歧义或任一格不符都会进入只允许 `stop_and_reobserve` 的恢复阶段。验证通过后以新 observation 替换旧累积状态，再推进一步。成功重观测会清除旧状态并用新观测重新求解。runtime 使用脚本化 planner/mock executor 自动测试，不连接相机、GPT endpoint、机器人关节或物理接触。
 - `cube_kinematics.py` 使用 canonical facelet 状态验证单步面转、逆转、半转和 solver 回放。它是逻辑/运动学状态层，不能替代当前 MuJoCo 单刚体场景中的物理分层转动。
 - `cube_pose.py` 保留 26 个可见 cubie 的 solved 坐标身份，在整数格点上更新选中层位置和局部贴纸法向量。它不提供 facelet 转换或物理接触模型。
-- `rubik_partial.py` 五面补全已接入 mock RUA task runtime。上述 24 朝向 sweep 仍是离线后处理，没有调用 runtime 累积流程。当前场景中的魔方是单刚体，不能由接触动力学转动单独一层。
+- `scripts/layered_cube_mjcf.py` 是隔离的 MuJoCo 层转 fixture。26 个 cubie 使用 freejoint，非选中层由 world-anchor weld 固定，选中 9 个 cubie 转接到对应 hinge carrier 并用 position servo 转动。完成后按当前世界位姿更新 weld 并恢复锚定。测试核对 18 种单面动作与 canonical pose/facelet 结果、selected 9 / unchanged 17、逆转恢复及失败回滚。状态面片由 MuJoCo body pose 导出，不是相机观测。Fixture 假设非选中 cubie 已由世界锚定，不包含双臂抓持、接触力学或 G2 场景连接。
+- `rubik_partial.py` 五面补全已接入 mock RUA task runtime。上述 24 朝向 sweep 仍是离线后处理，没有调用 runtime 累积流程。G2 桌面场景中的魔方仍是单刚体，不能由该场景接触动力学转动单独一层。隔离 fixture 仅验证已锚定 cube core 条件下的伺服层转。
 - 完整 G2 stationary 和 `motion_then_stop` 场景，以及 WSL MuJoCo EGL RGB-D 渲染已通过仿真验证。G2 关节在场景运行器中保持初始姿态。没有发现 G2 控制器或腕部相机硬件，没有进行真实机器人测试。
 - 位置 IK 检查只覆盖预抓取位置。实际侧向接触处有约 18–24 mm 夹爪基座穿透，抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
 
