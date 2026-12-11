@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**状态：** 实施中。魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、mock executor 单技能 coordinator 和独立 hinge/carrier 层转/RGB-D fixture 已实现；Windows 与 WSL 的完整测试均为 229 passed。
+**状态：** 实施中。魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、稳定跟踪/抓持门控的 mock executor coordinator 和独立 hinge/carrier 层转/RGB-D fixture 已实现；Windows 与 WSL 的完整测试均为 247 passed。
 
 ## 已验证能力与当前边界
 
@@ -14,6 +14,9 @@
 - decoder 已在固定 G2 模型的仿真腕部相机渲染上作探索性检查。seed 1、3、41 有效输出 17、25、26 个已知格，与场景真值无 oracle mismatch；seed 0、8 因面中心共识歧义返回 `needs_reorient`。这不是实体硬件测试。
 - WSL 使用固定 wrist-camera mounts 对 AgiBot G2 仿真模型的空中固定中心位置渲染全部 24 种离散朝向。10/24 输出 partial facelets，其并集覆盖 53/54 格且无重叠分歧，包含五个完整面及 L 面 8/9 格。离线将不完整的 L 面设为未知后，`infer_missing_face` 返回唯一状态并精确匹配场景 scramble；`solve_facelets` 返回 22 步并回放至 solved。该过程没有机器人运动或抓取，也没有接入 runtime accumulation。
 - `rua_runtime.py` 已把 canonical RGB-D decoder result 的跨观察 facelet 累积、冲突拒绝、唯一五面补全、确定性求解、单步技能规划与 mock executor 反馈接在一起。每步只执行一个注册技能。旋转调用必须匹配 solver 队列首步，executor 必须返回 `move_applied`、同一 move 和 post-turn facelet observation。runtime 按预期 move 从当前完整状态预测下一状态，并逐格比对新观测中所有已知格，同时要求至少观测到一个预测颜色有变化的位置，避免沿用转动前的未变化单格证据。缺观测、无变化位置证据、歧义或任一格不符都会进入只允许 `stop_and_reobserve` 的恢复阶段。验证通过后以新 observation 替换旧累积状态，再推进一步。成功重观测会清除旧状态并用新观测重新求解。runtime 使用脚本化 planner/mock executor 自动测试，不连接相机、GPT endpoint、机器人关节或物理接触。
+- Runtime 从 `TRACK_CUBE_UNTIL_STABLE` 开始，只在目标报告具有非空 target ID、有效世界位姿/近似单位四元数、新鲜 observation ref、阈值内置信度与速度及足够稳定时长后进入 `GRASP_AND_STABILIZE_CUBE`。目标 observation ref 不允许重放。持有期间提供的 target report 也必须匹配原目标并通过位姿、四元数、置信度、速度、稳定时长和新鲜度校验。执行器提供的 held 状态或目标 ID 一旦与已验证状态矛盾，runtime 立即进入恢复，当前 face turn 不推进。执行器确认 `cube_held_stable`、`held=true` 且 target ID 匹配后才允许 inspect、reorient、rotate 或 release。抓取/释放状态在 mock 流程内做强制校验，不能据此宣称硬件抓取可用。
+- 面片 observation ref 必须存在且在整个 task 中不重复，重抓不会清除已使用 ref。重抓后重用抓取前图像会被拒绝。Rotate executor 显式报告 `needs_regrasp` 时，mock runtime 可只开放 `regrasp` 或 `stop_and_reobserve`。Regrasp 必须确认仍持有相同 target ID，成功后清除旧 facelet/solver state 并强制重新读面、重新求解。普通 turn 失败仍只允许 stop-and-reobserve。
+- `RuntimeStep` 带 task ID、单调 sequence ID、observation ref 和 runtime wall-clock duration。executor 的 target report/held 状态/观测引用会自动进入后续 planner observation。释放需验证 held=false、target ID 匹配且 facelet state solved；finish 需已释放、solved 且执行器回报不与已释放状态矛盾。全部使用 scripted planner/mock executor，不连接实体 G2。
 - `cube_kinematics.py` 使用 canonical facelet 状态验证单步面转、逆转、半转和 solver 回放。它是逻辑/运动学状态层，不能替代当前 MuJoCo 单刚体场景中的物理分层转动。
 - `cube_pose.py` 保留 26 个可见 cubie 的 solved 坐标身份，在整数格点上更新选中层位置和局部贴纸法向量。它不提供 facelet 转换或物理接触模型。
 - `scripts/layered_cube_mjcf.py` 是隔离的 MuJoCo 层转和相机 fixture。26 个 cubie 使用 freejoint，非选中层由 world-anchor weld 固定，选中 9 个 cubie 转接到对应 hinge carrier 并用 position servo 转动。完成后按当前世界位姿更新 weld 并恢复锚定。fixture 的 `render_rgbd()` 返回真正渲染的 RGB/depth、fovy 和相机位姿，可直接交给 `RGBDFaceletDecoder`。R 面转动后的斜视相机 partial result 中 27 个已知格均与预测逻辑状态匹配；overhead 单面视角安全返回 `needs_reorient`。状态面片 oracle 从 MuJoCo body pose 另行读取，不注入 decoder。Fixture 假设非选中 cubie 已由世界锚定，不包含双臂抓持、接触力学或 G2 场景连接。伺服未到位时尝试回滚，后置检查/读帧异常会要求 reset。
@@ -21,7 +24,7 @@
 - 完整 G2 stationary 和 `motion_then_stop` 场景，以及 WSL MuJoCo EGL RGB-D 渲染已通过仿真验证。G2 关节在场景运行器中保持初始姿态。没有发现 G2 控制器或腕部相机硬件，没有进行真实机器人测试。
 - 位置 IK 检查只覆盖预抓取位置。实际侧向接触处有约 18–24 mm 夹爪基座穿透，抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
 
-下文的请求/结果循环、技能清单和状态机仍描述完整目标架构。`rua_runtime.py` 仅提供 mock executor 的单技能状态协调，不是连接真实 RUA、相机或低层机器人控制器的端到端实现。
+下文的请求/结果循环、技能清单和状态机描述完整目标架构。`rua_runtime.py` 提供从 mock stable-track/grasp gate 到 solver move/release 的单技能状态协调，尚未连接真实 RGB-D acquisition、相机标定/运动补偿、G2 低层运动或物理抓取 executor。
 
 ## 场景和启动模式
 

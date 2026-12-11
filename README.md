@@ -10,9 +10,9 @@ AgiBot G2 + Ominipicker 轮式底盘双臂平台。当前仿真固定底盘停�
 
 LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告，并按需返回贴纸状态。已提供合法魔方状态时可以跳过贴纸读取。目标架构中，LLM 逐项调用抓取固定、整颗魔方重定向、指定面转动和放下技能，机器人每步返回执行状态与新观察。
 
-`rua_runtime.py` 已提供确定性的 mock runtime coordinator，将 canonical decoder partial-facelet 观测累积、唯一五面补全、求解器 move queue 和受限 planner/单步 executor 串接起来。每个转面动作须收到匹配的执行回报和 post-turn RGB-D facelet 观测，观测中所有已知格都必须与预测状态一致后才推进队列。失败或证据不匹配时只开放安全重观测技能。相机采集、相机/world 到 canonical 的变换、GPT endpoint 和机器人控制器仍由外部适配层提供。
+`rua_runtime.py` 已提供确定性的 mock runtime coordinator。它从 `track_cube_until_stable` 开始，要求新鲜目标帧满足稳定时长、置信度、线速度、角速度和位姿格式后才开放 `grasp_and_stabilize_cube`。只有执行器明确确认持有相同目标后才允许读面、重定向和转面。每个转面动作须收到匹配的执行回报和 post-turn RGB-D facelet 观测，观测中所有已知格都必须与预测状态一致后才推进队列。失败或证据不匹配时只开放安全重观测技能。执行器 observation ref 与持有状态会进入下一轮 planner observation，RuntimeStep 记录 runtime wall-clock duration。相机采集、相机/world 到 canonical 的变换、GPT endpoint 和机器人控制器仍由外部适配层提供。
 
-该 runtime 目前只通过 scripted planner 和 mock executor 仿真测试。它不代表实际 RGB-D 采集、G2 关节运动、抓取、魔方重定向、分层面转或释放已连接或验证。
+该 runtime 目前只通过 scripted planner 和 mock executor 仿真测试。稳定门控和持有标志是 adapter contract 检查，不代表当前本机有 RGB-D target-report adapter 或抓取策略。它不代表实际 RGB-D 采集、G2 关节运动、抓取、魔方重定向、分层面转或释放已连接或验证。
 
 ## 文档
 
@@ -22,8 +22,9 @@ LLM 根据任务请求观察。机器人返回图像引用、目标跟踪报告�
 
 ## 当前阶段
 
-- 完整项目测试在 Windows 与 WSL 均为 229 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
-- Runtime 集成测试覆盖跨观察累积、冲突后安全重观测、唯一五面补全、每个 face turn 后的图像状态核对、按序单步转动和已验证的 release/finish。测试使用 scripted planner 与 mock executor，不调用真实 GPT 或机器人。
+- 完整项目测试在 Windows 与 WSL 均为 247 passed，两端各有两条既有 `urdf2mjcf` Pydantic deprecation warnings。
+- Runtime 集成测试覆盖稳定追踪门控、抓取/持有确认、跨观察累积、冲突后安全重观测、唯一五面补全、每个 face turn 后的图像状态核对、按序单步转动、按需 regrasp 和已验证的 release/finish。测试使用 scripted planner 与 mock executor，不调用真实 GPT 或机器人。
+- Runtime 以 `track_cube_until_stable` 为起点，只接受未重放的 target report，检查目标位姿、近似单位四元数、置信度、线/角速度和稳定时长；接着要求 executor 确认相同 target ID 已 held 才开放 cube inspection/turn。持有期间持续校验稳定报告和目标身份。面片观察引用在求解步骤间保持唯一，重抓后重放旧面片帧会进入恢复。每个 `RuntimeStep` 记录 task/sequence、observation ref 和 runtime wall-clock duration。以上是 mock schema gate，尚无实体 tracking/grasp skill adapter。
 - `cube_kinematics.py` 提供 canonical URFDLB facelet 的逻辑/运动学状态后端，可逐个应用 solver move 并回放到 solved。它用于验证状态转移和 runtime 合同，不表示 MuJoCo 接触层转动或真实机器人动作。
 - `cube_pose.py` 提供 26 个可见 cubie 的整数格点 pose 后端。`scripts/layered_cube_mjcf.py` 另提供实验性 MuJoCo fixture，通过铰链 carrier 和 weld 约束伺服转动选中层，同时将其余 cubie 锚定在世界系。fixture 会渲染 RGB/depth 帧供 decoder 处理，overhead 单面视角会安全返回 `needs_reorient`。伺服未到位时尝试回滚，回滚失败或后置状态校验不一致时要求 reset。状态 oracle 来自 MuJoCo body pose，不是相机。测试只验证约束层转动、渲染解码和状态映射，不包含手部接触、G2 臂控或实体机器人动作。
 - `cube_facelets_vision.py` 从调用方同步的左、右腕部 RGB-D 视图（每次最多两路）解码方向规范化的部分 URFDLB facelets。面中心候选必须唯一、两两一致且位于 `cube_size / 6` 范围内；并列歧义返回 `needs_reorient`。测试覆盖稀疏可见面有 5 个贴纸命中时仍可拟合。
