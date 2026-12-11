@@ -69,7 +69,7 @@ New-Item -ItemType Directory -Force $build | Out-Null
 ## 目前已验证的仿真能力
 
 - MuJoCo 模型可加载 58 个上游 URDF link，并输出 59 bodies、46 joints、32 个剩余 actuator 和 102 个 G2 自身几何体。51 个 URDF inertial 都通过主轴旋转对角化保留原 link 系惯性张量。场景另外添加桌面、魔方核心及 54 个贴纸。Ominipicker 的 swept-volume base hull 已替换为厂商 convex base mesh，并在左右手各 8 个活动手指 link 上加入对应厂商 convex mesh，总计新增 18 个碰撞几何体。
-- 场景运行器把夹爪主关节初值设为 `-0.785398 rad`，接近固定版 EVA-CLIENT G2 初始向量的 `-0.785 rad`。将该值代入上游 mimic 比率时，厂商网格的指间距离大于 `0 rad` 时的距离。MuJoCo 中同时应用 mimic 比率和球铰闭环时，张开位置的球铰连接点相差约 35–39 mm。
+- 场景运行器把夹爪主关节初值对齐到固定版 EVA-CLIENT G2 初始向量的 `-0.785 rad`。EVA G2 teleop 配置将 `gripper_open=0`、`gripper_close=-0.785`。本机 MuJoCo 直接按 URDF mimic 比率设置关节时，厂商网格指间几何距离随负向角度增大，和 teleop 的开合标签相反。启用 mimic 与球铰闭环时，home 姿态下两组连接点残差为 35–39 mm。将约束与网格单独诊断，释放两个内指从动关节并在角限内优化后，`-0.785 rad` 下内指闭环残差仍为 24.18 mm。故当前场景主关节值仅复现上游 home 向量，不可将其描述为已验证的仿真张开位。开合语义、内指 mimic 和闭环锚点仍需与硬件/厂商模型核对。
 - 转换脚本把 `package://g2_description/meshes/...` 安全解析到上游 `meshes/` 目录，将空 material name 规范化，使用上游 14 个 mimic 比例创建 joint equality，使用 4 个自定义闭环关节创建 connect equality，并移除 mimic joints 上的独立 actuator。
 - 底盘固定。双臂使用 EVA-CLIENT 发布的初始关节姿态。只针对预抓取位置做过位置 IK 与碰撞抽样检查，当前默认魔方范围限制为 x=0.76–0.87 m、y=−0.10–0.10 m。夹爪现在有逐 link convex 碰撞体，但仍未通过抓取测试。在一组覆盖该桌面区域的固定腕部方向/目标中心静态探测中，未找到同时满足张开时无碰撞、闭合时内外指均接触魔方且基座/腕相机无穿透的姿态；探测候选中仍出现基座与魔方约 38–41 mm 穿透。该探测使用位置型 DLS IK，不是可达性证书，也没有闭合抬升保持。因此当前碰撞几何只提供更真实的接触查询条件，不证明可夹持。当前场景运行器在每个物理步将机器人关节保持在初始姿态，魔方目标运动由可复现的有界轨迹生成，随后由 MuJoCo 接触和桌面摩擦完成静止阶段。
 - 在 G2 初始姿态下根据魔方工位中心配置腕部相机外参初值，渲染 640×480 RGB 和 depth。场景运行器输出目标物体模拟位姿和用于回放对照的真值静止判定。

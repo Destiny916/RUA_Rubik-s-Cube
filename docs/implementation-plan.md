@@ -71,7 +71,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 ### P1：机器人模型与仿真最小闭环
 
 - `urdf2mjcf==0.2.39` 与 MuJoCo 4.1 经项目适配脚本加载 G2 模型，结果含 59 bodies、46 joints、32 actuators、102 个机器人 geoms 和 18 个 equality constraints。转换脚本替换 Ominipicker swept-hull collision，加入左右手 base 与各 8 个活动指节 convex collision。URDF 惯性主轴对角化精确保留 link 系惯性张量；完整 URDF 规范化入口测试通过。
-- G2 仿真初始夹爪主关节设在 `-0.785398 rad`。将此值代入上游 mimic 比率时，厂商网格显示指间距离增大，但球铰约束两端仍相差约 35–39 mm。夹爪整套动力学约束和接触抓取仍需验证。
+- G2 仿真初始夹爪主关节对齐固定版 EVA-CLIENT home 向量的 `-0.785 rad`。EVA G2 teleop 配置将 `0 rad` 映射为 open、`-0.785 rad` 映射为 close；但当前 MuJoCo 厂商手指网格按 URDF mimic 比率运动时，指间几何距离随角度的变化与该动作语义相反。启用 mimic 与球铰闭环后，home 姿态连接点总残差约 35–39 mm；只释放并优化内指两个从动关节后残差仍为 24.18 mm。故该 home 数值只用于重现 EVA 初始向量，不可当作仿真张开姿态，抓取/夹爪动力学尚未验证。
 - 新增可选 EVA G2 ZMQ 客户端，读取 `WireObservation` 中的 24 维关节位置及三路彩色图像，并将一个 24 维关节位置目标编码为 `WireAction`。Windows 与 WSL 的本机回环测试覆盖新帧获取、跳过无效帧、拒收重复时间戳、BGR 转 RGB 和关节目标校验。EVA fake node、GDK 节点与 `CubeTaskRuntime` 执行器的集成仍待验证。
 - `convert_g2_to_mjcf.py` 已在左右腕 link 添加 RGB-D 相机，固定姿态 smoke test 及场景运行器均能输出 640×480 RGB 与深度帧。相机目前依据初始姿态瞄准桌面工位中心，外参是假设值，需用实测安装位姿和图像检查校准。
 - 基于位置 IK 和 MuJoCo 几何检查，双臂分别能从当前初始姿态将末端中心移到魔方侧面预抓取偏移约 90 mm、目标高度 0.78–0.82 m，魔方中心 x≤0.87 m 的抽样工作区内，位置误差 <0.5 mm 且该初始预抓取对测试无碰撞。x=0.90 m 边缘位开始出现碰撞/可达性边界，默认随机 X 范围因此收紧到 0.76–0.87 m。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 穿透；更换逐 link convex 碰撞网格后的桌面扫描仍未找到有效 pinch pose，候选有约 38–41 mm 基座穿透，故实际抓取、双臂协同、90 度转面和更大 y 范围尚未验证。

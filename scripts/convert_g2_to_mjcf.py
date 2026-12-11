@@ -343,8 +343,7 @@ def _add_constraints(
     }
 
 
-GRIPPER_OPEN_POSITION = -0.7853981633974483
-GRIPPER_CLOSED_POSITION = 0.0
+GRIPPER_HOME_POSITION = -0.785
 
 
 INITIAL_JOINT_POSITIONS = {
@@ -370,8 +369,8 @@ INITIAL_JOINT_POSITIONS = {
     "idx03_body_joint3": 0.10025,
     "idx04_body_joint4": 0.0,
     "idx05_body_joint5": 0.0,
-    "idx31_gripper_l_inner_joint1": GRIPPER_OPEN_POSITION,
-    "idx71_gripper_r_inner_joint1": GRIPPER_OPEN_POSITION,
+    "idx31_gripper_l_inner_joint1": GRIPPER_HOME_POSITION,
+    "idx71_gripper_r_inner_joint1": GRIPPER_HOME_POSITION,
 }
 
 

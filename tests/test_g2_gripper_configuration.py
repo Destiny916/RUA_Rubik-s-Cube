@@ -2,8 +2,7 @@ import mujoco
 import numpy as np
 
 from scripts.convert_g2_to_mjcf import (
-    GRIPPER_CLOSED_POSITION,
-    GRIPPER_OPEN_POSITION,
+    GRIPPER_HOME_POSITION,
     INITIAL_JOINT_POSITIONS,
     _set_initial_joint_positions,
 )
@@ -28,10 +27,10 @@ def _gripper_model():
     return model
 
 
-def test_initial_g2_gripper_positions_are_open():
-    assert GRIPPER_OPEN_POSITION == INITIAL_JOINT_POSITIONS["idx31_gripper_l_inner_joint1"]
-    assert GRIPPER_OPEN_POSITION == INITIAL_JOINT_POSITIONS["idx71_gripper_r_inner_joint1"]
-    assert GRIPPER_OPEN_POSITION < GRIPPER_CLOSED_POSITION
+def test_initial_g2_gripper_positions_match_eva_home_vector():
+    assert GRIPPER_HOME_POSITION == INITIAL_JOINT_POSITIONS["idx31_gripper_l_inner_joint1"]
+    assert GRIPPER_HOME_POSITION == INITIAL_JOINT_POSITIONS["idx71_gripper_r_inner_joint1"]
+    assert GRIPPER_HOME_POSITION == -0.785
 
     model = _gripper_model()
     data = mujoco.MjData(model)
@@ -48,11 +47,11 @@ def test_initial_g2_gripper_positions_are_open():
         "idx71_gripper_r_inner_joint1",
     )
 
-    assert data.qpos[model.jnt_qposadr[left_joint]] == GRIPPER_OPEN_POSITION
-    assert data.qpos[model.jnt_qposadr[right_joint]] == GRIPPER_OPEN_POSITION
+    assert data.qpos[model.jnt_qposadr[left_joint]] == GRIPPER_HOME_POSITION
+    assert data.qpos[model.jnt_qposadr[right_joint]] == GRIPPER_HOME_POSITION
 
     _set_initial_joint_positions(model, data)
     np.testing.assert_allclose(
         data.qpos[[model.jnt_qposadr[left_joint], model.jnt_qposadr[right_joint]]],
-        (GRIPPER_OPEN_POSITION, GRIPPER_OPEN_POSITION),
+        (GRIPPER_HOME_POSITION, GRIPPER_HOME_POSITION),
     )
