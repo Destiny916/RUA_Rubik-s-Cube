@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from copy import copy
 import json
 from pathlib import Path
@@ -17,10 +18,11 @@ from cube_facelets_vision import RGBDFaceletDecoder
 from cube_kinematics import KinematicCube
 from rubik_state import validate_facelets
 from scripts.compare_g2_grasp_contact import (
-    GraspTrial, OPEN_ANGLE_RAD, SERVO_CLOSE_RAD, _target_pose, configure_gripper_dynamics,
+    GraspTrial, OPEN_ANGLE_RAD, SERVO_CLOSE_RAD, SERVO_TORQUE_LIMIT_NM, _target_pose, configure_gripper_dynamics,
 )
 from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, _observe_post_turn, measure_facelets
 from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, MIN_CONTACT_N, _solve_wrist
+from scripts.run_g2_supported_turn import RIGHT_TRANSIT_RAD
 from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
 
 
@@ -232,6 +234,29 @@ TURN_PREGRASP_SEED_RAD = np.array([
 ])
 
 
+MOTION_TURN_CENTER_M = (0.73, -0.06, 0.85)
+MOTION_TURN_RIGHT_SEED_RAD = np.array([
+    0.4442215053867957, -1.434655002156088, -0.17487977819162762, -0.6184419644549763,
+    0.35723539603495197, -0.9142793002591697, 1.2795485122931958,
+])
+MOTION_TURN_PREGRASP_SEED_RAD = np.array([
+    0.5463977647588669, -1.4282054752318991, -0.3156857611123352, -0.5793789812318436,
+    0.5739479423194974, -0.9741249573335514, 1.349938328695657,
+])
+
+
+# The EGL and Windows reference runs reach slightly different held poses.
+# Seed the matching redundant wrist branch for those reference environments.
+MOTION_TURN_WSL_RIGHT_SEED_RAD = np.array([
+    0.4162085055167485, -1.432972235076594, -0.07344355205400623, -0.6142597156194286,
+    0.3069827737684304, -0.9068908122749183, 1.3363194822715723,
+])
+MOTION_TURN_WSL_PREGRASP_SEED_RAD = np.array([
+    0.5340488829011258, -1.4232661686357597, -0.2643812105204849, -0.5819088762736849,
+    0.5439716892479283, -0.9644708133932152, 1.3726100340920837,
+])
+
+
 class TabletopTurn(LowerLayerHandoff):
     """Follow the visual handoff with one contact-driven U in the same simulation."""
 
@@ -255,8 +280,8 @@ class TabletopTurn(LowerLayerHandoff):
     def _read_unlocked_cube(self, data, start, advance):
         command = start.copy()
 
-        def move(label, duration, goal, *, require_left=False):
-            report = advance(label, duration, goal, require_left=require_left)
+        def move(label, duration, goal, **kwargs):
+            report = advance(label, duration, goal, **kwargs)
             command[:] = goal
             return report
 
@@ -265,41 +290,50 @@ class TabletopTurn(LowerLayerHandoff):
         pickup = self.pickup
         before = measure_facelets(model, data)
         target = command.copy()
-        target[self.left_qpos] = TURN_LEFT_HOLD_RAD
+        workcell_center = MOTION_TURN_CENTER_M if self.motion else TURN_CENTER_M
+        target[self.left_qpos] = self._plan_turn_support(data, observation) if self.motion else TURN_LEFT_HOLD_RAD
         self._check_carry_path(data, command, target, observation)
         move("align_for_turn", 2.0, target, require_left=True)
         move("aligned_hold", 0.6, target, require_left=True)
         mujoco.mj_forward(model, data)
         with mujoco.Renderer(model, width=640, height=480) as renderer:
             frames, _ = _capture_wrist_views(model, data, renderer, None, data.time)
-        visual_pose = RGBDFaceletDecoder().decode_multiview(frames, cube_center_hint_world=TURN_CENTER_M)
+        visual_pose = RGBDFaceletDecoder().decode_multiview(frames, cube_center_hint_world=workcell_center)
         if visual_pose.cube_center_world is None or visual_pose.cube_rotation_world is None:
             raise ValueError(visual_pose.reason or "pre_turn_pose_unavailable")
         center = np.asarray(visual_pose.cube_center_world)
         rotation = np.asarray(visual_pose.cube_rotation_world)
         pregrasp, path = self._plan_turn(data, center, rotation)
         view = command[pickup.arm_qpos].copy()
+        spin_time = 0.42 if self.motion else 0.28
         steps = [
+            *((("turn_transit", 1.4, RIGHT_TRANSIT_RAD, OPEN_ANGLE_RAD),) if self.motion else ()),
             ("turn_pregrasp", 1.4, pregrasp, OPEN_ANGLE_RAD),
             ("turn_approach", 0.85, path[0], OPEN_ANGLE_RAD),
             ("turn_close", 0.9, path[0], SERVO_CLOSE_RAD),
-            *((f"turn_spin_{index}", 0.28, angles, SERVO_CLOSE_RAD) for index, angles in enumerate(path[1:], 1)),
+            *((f"turn_spin_{index}", spin_time, angles, SERVO_CLOSE_RAD) for index, angles in enumerate(path[1:], 1)),
             ("turn_settle", 0.3, path[-1], SERVO_CLOSE_RAD),
             ("turn_release", 0.6, path[-1], OPEN_ANGLE_RAD),
             *((f"turn_retreat_{index}", 0.28, angles, OPEN_ANGLE_RAD)
               for index, angles in enumerate(path[-2::-1], 1)),
             ("turn_clear", 0.85, pregrasp, OPEN_ANGLE_RAD),
+            *((("turn_return_transit", 1.4, RIGHT_TRANSIT_RAD, OPEN_ANGLE_RAD),) if self.motion else ()),
             ("turn_return_view", 1.4, view, OPEN_ANGLE_RAD),
             ("turn_observe", 0.4, view, OPEN_ANGLE_RAD),
         ]
         hinge = model.joint(HINGE_NAME)
         angle_before = float(data.qpos[hinge.qposadr[0]])
+        turn_torque = 0.7 if self.motion else SERVO_TORQUE_LIMIT_NM
+        if self.motion:
+            # Simulation pad coefficient calibrated for contact in the motion-scene grip.
+            for tip in self.tip_index.keys() - self.right_tips:
+                model.geom_friction[tip, 0] = 1.3
         self.turn_in_progress = True
         try:
             for label, duration, angles, jaw in steps:
                 target = command.copy()
                 target[pickup.arm_qpos], target[pickup.master_qpos] = angles, jaw
-                evidence = move(label, duration, target, require_left=True)
+                evidence = move(label, duration, target, require_left=True, right_torque_limit=turn_torque)
                 if label.startswith("turn_spin_") and evidence["right_bilateral_samples"] == 0:
                     raise ValueError("right_bilateral_turn_contact_missing")
         finally:
@@ -307,7 +341,10 @@ class TabletopTurn(LowerLayerHandoff):
         mujoco.mj_forward(model, data)
         measured = float(data.qpos[hinge.qposadr[0]]) - angle_before
         finger_loads, _ = self._contacts(data, set())
-        vision = _observe_post_turn(model, data, before, "U", cube_center_hint_world=visual_pose.cube_center_world)
+        # In the motion-scene grip, contact can shift the cube within the
+        # supporting fingers. Estimate its center again from the fresh frames.
+        center_hint = None if self.motion else visual_pose.cube_center_world
+        vision = _observe_post_turn(model, data, before, "U", cube_center_hint_world=center_hint)
         expected = KinematicCube.from_facelets(before).apply_move("U").facelets
         turn_result = {
             "move": "U", "angle_rad": measured, "pre_turn_center_world_m": visual_pose.cube_center_world,
@@ -319,6 +356,22 @@ class TabletopTurn(LowerLayerHandoff):
             ),
         }
         return {**observation, "turn": turn_result}
+
+    def _plan_turn_support(self, data, observation):
+        center = np.asarray(observation["center_world_m"])
+        rotation = np.asarray(observation["rotation_world"])
+        wrist_in_cube = rotation.T @ data.xmat[self.left_base].reshape(3, 3)
+        wrist_offset = rotation.T @ (data.xpos[self.left_base] - center)
+        # Express the target as a yaw about the cube axis, then a world tilt.
+        workcell_rotation = (
+            Rotation.from_euler("y", 15.0, degrees=True).as_matrix()
+            @ Rotation.from_euler("z", -100.0, degrees=True).as_matrix()
+        )
+        return _solve_wrist(
+            self.model, copy(data), self.left_arm, self.left_base,
+            MOTION_TURN_CENTER_M + workcell_rotation @ wrist_offset,
+            workcell_rotation @ wrist_in_cube, data.qpos[self.left_qpos],
+        )
 
     def _check_carry_path(self, data, command, target, observation):
         model, pickup = self.model, self.pickup
@@ -351,15 +404,23 @@ class TabletopTurn(LowerLayerHandoff):
     def _plan_turn(self, data, center, rotation):
         model, pickup = self.model, self.pickup
         proxy = copy(data)
-        axis, closing = rotation[:, 2], -rotation[:, 1]
-        tilt = math.radians(15.0)
+        axis = rotation[:, 2]
+        if self.motion:
+            closing, tilt = rotation[:, 1], math.radians(25.0)
+            pivot_height, depth, end_angle = 0.021, 0.139, -1.582
+            if sys.platform == "win32":
+                seed, pregrasp_seed = MOTION_TURN_RIGHT_SEED_RAD, MOTION_TURN_PREGRASP_SEED_RAD
+            else:
+                seed, pregrasp_seed = MOTION_TURN_WSL_RIGHT_SEED_RAD, MOTION_TURN_WSL_PREGRASP_SEED_RAD
+        else:
+            closing, tilt = -rotation[:, 1], math.radians(15.0)
+            pivot_height, depth, end_angle = 0.023, 0.152, -1.587
+            seed, pregrasp_seed = TURN_RIGHT_SEED_RAD, TURN_PREGRASP_SEED_RAD
         approach = -axis * math.cos(tilt) + np.cross(closing, -axis) * math.sin(tilt)
         orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-        pivot = center + 0.023 * axis
-        depth = 0.152
+        pivot = center + pivot_height * axis
         path = []
-        seed = TURN_RIGHT_SEED_RAD
-        for angle in np.linspace(0, -1.587, 11):
+        for angle in np.linspace(0, end_angle, 11):
             turn = Rotation.from_rotvec(axis * angle).as_matrix()
             seed = _solve_wrist(
                 model, proxy, pickup.arm_ids, pickup.base, pivot - depth * (turn @ approach), turn @ orientation, seed
@@ -367,7 +428,7 @@ class TabletopTurn(LowerLayerHandoff):
             path.append(seed)
         pregrasp = _solve_wrist(
             model, proxy, pickup.arm_ids, pickup.base, pivot - (depth + 0.045) * approach, orientation,
-            TURN_PREGRASP_SEED_RAD,
+            pregrasp_seed,
         )
         return pregrasp, path
 

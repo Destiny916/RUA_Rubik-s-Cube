@@ -163,7 +163,7 @@ class HandoffTrial:
         continuation = {}
         initial_height = float(data.qpos[pickup.cube_qpos + 2])
 
-        def advance(label, duration, goal, *, require_left=False):
+        def advance(label, duration, goal, *, require_left=False, right_torque_limit=SERVO_TORQUE_LIMIT_NM):
             nonlocal command
             samples = round(duration / model.opt.timestep)
             both_hands = left_only = left_samples = right_samples = table_samples = unsupported_samples = 0
@@ -179,7 +179,7 @@ class HandoffTrial:
                 error = target[pickup.master_qpos] - data.qpos[pickup.master_qpos]
                 right_effort = 22.0 * error - 0.18 * data.qvel[pickup.master_dof]
                 data.qfrc_applied[pickup.master_dof] = np.clip(
-                    right_effort, -SERVO_TORQUE_LIMIT_NM, SERVO_TORQUE_LIMIT_NM
+                    right_effort, -right_torque_limit, right_torque_limit
                 )
                 mujoco.mj_forward(model, data)
                 force, table = self._contacts(data, collisions)
