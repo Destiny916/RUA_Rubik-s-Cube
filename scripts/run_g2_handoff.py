@@ -1,0 +1,315 @@
+"""Run a contact-verified right-to-left cube handoff on the MuJoCo G2."""
+
+from __future__ import annotations
+
+import argparse
+from copy import copy
+import json
+from pathlib import Path
+
+import mujoco
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
+
+from cube_facelets_vision import RGBDFaceletDecoder
+from scripts.compare_g2_grasp_contact import (
+    GraspTrial,
+    OPEN_ANGLE_RAD,
+    SERVO_CLOSE_RAD,
+    SERVO_TORQUE_LIMIT_NM,
+    _load_motion_checkpoint,
+    _target_pose,
+    configure_gripper_dynamics,
+)
+from scripts.run_mujoco_scenario import _capture_wrist_views
+
+
+LEFT_PREGRASP_RAD = np.array([0.528648, -1.690654, -0.402450, -1.422019, -0.745418, 0.349823, 1.291395])
+LEFT_GRASP_SEED_RAD = np.array([0.350495, -1.715382, -0.343869, -1.099942, -0.881283, 0.168568, 1.140911])
+MIN_CONTACT_N = 0.1
+
+
+def _arm_geoms(model: mujoco.MjModel, side: str) -> set[int]:
+    return {
+        geom.id for geom in (model.geom(i) for i in range(model.ngeom))
+        if geom.name.startswith((f"arm_{side}_", f"gripper_{side}_")) and geom.name.endswith("_collision")
+    }
+
+
+def _solve_wrist(model, proxy, joints, wrist, position, orientation, seed):
+    addresses = model.jnt_qposadr[joints]
+    lower, upper = model.jnt_range[joints].T
+
+    def error(angles):
+        proxy.qpos[addresses] = angles
+        mujoco.mj_kinematics(model, proxy)
+        actual = proxy.xmat[wrist].reshape(3, 3)
+        return np.r_[
+            proxy.xpos[wrist] - position,
+            0.15 * Rotation.from_matrix(orientation @ actual.T).as_rotvec(),
+        ]
+
+    fit = least_squares(error, np.clip(seed, lower, upper), bounds=(lower, upper), max_nfev=100)
+    if np.linalg.norm(fit.fun) > 0.002:
+        raise ValueError("handoff wrist pose is outside the tested workspace")
+    return fit.x
+
+
+class HandoffTrial:
+    """Continue a verified pickup in the same simulation without resetting the cube."""
+
+    def __init__(self, pickup: GraspTrial):
+        self.pickup = pickup
+        self.model = pickup.model
+        model = self.model
+        self.left_arm = [model.joint(f"idx{21 + i}_arm_l_joint{i + 1}").id for i in range(7)]
+        self.left_qpos = model.jnt_qposadr[self.left_arm]
+        self.left_base = model.body("gripper_l_base_link").id
+        self.left_jaw = int(model.jnt_qposadr[model.joint("idx31_gripper_l_inner_joint1").id])
+        self.left_geoms = _arm_geoms(model, "l")
+        self.right_geoms = _arm_geoms(model, "r")
+        self.tip_index = {
+            model.geom(f"gripper_{side}_{finger}_link4_collision").id: i
+            for i, (side, finger) in enumerate(
+                (("l", "inner"), ("l", "outer"), ("r", "inner"), ("r", "outer"))
+            )
+        }
+        self.cube_body = model.geom_bodyid[pickup.cube_geom]
+        self.gripper_bases = {model.geom(f"gripper_{side}_base_link_collision").id for side in ("l", "r")}
+
+    def _left_path_clear(self, proxy, start, goal):
+        model = self.model
+        obstacles = self.right_geoms | {self.pickup.table_geom, self.pickup.cube_geom}
+        for fraction in np.linspace(0, 1, 17):
+            proxy.qpos[self.left_qpos] = start + fraction * (goal - start)
+            mujoco.mj_kinematics(model, proxy)
+            if any(
+                mujoco.mj_geomDistance(model, proxy, left, other, 0.15, None) < 0.001
+                for left in self.left_geoms for other in obstacles
+            ):
+                return False
+        return True
+
+    def run(self, data: mujoco.MjData, command: np.ndarray) -> dict:
+        model, pickup = self.model, self.pickup
+        right_qpos = pickup.arm_qpos
+        # Vendor collision geoms accept object contacts, but have no arm-arm
+        # pairs. Add one dedicated mask bit for opposite-arm contacts.
+        model.geom_contype[list(self.left_geoms)] |= 2
+        model.geom_conaffinity[list(self.right_geoms)] |= 2
+        mujoco.mj_setConst(model, mujoco.MjData(model))
+        actuators = pickup._configure_position_actuators()
+        actuator_joints = model.actuator_trnid[actuators, 0]
+        actuator_qpos = model.jnt_qposadr[actuator_joints]
+        actuator_dofs = model.jnt_dofadr[actuator_joints]
+        proxy = copy(data)
+        mujoco.mj_kinematics(model, proxy)
+        if not self._left_path_clear(proxy, data.qpos[self.left_qpos], LEFT_PREGRASP_RAD):
+            return {"handoff_succeeded": False, "reason": "left_observation_path_blocked"}
+
+        phases = {}
+        observations = {}
+        initial_height = float(data.qpos[pickup.cube_qpos + 2])
+
+        def advance(label, duration, goal):
+            nonlocal command
+            samples = round(duration / model.opt.timestep)
+            both_hands = left_only = table_samples = unsupported_samples = 0
+            peak_force = 0.0
+            collisions = set()
+            min_height = float("inf")
+            max_slip = 0.0
+            for step in range(1, samples + 1):
+                progress = step / samples
+                target = command + (goal - command) * (progress * progress * (3.0 - 2.0 * progress))
+                data.ctrl[actuators] = target[actuator_qpos]
+                data.qfrc_applied[actuator_dofs] = data.qfrc_bias[actuator_dofs]
+                error = target[pickup.master_qpos] - data.qpos[pickup.master_qpos]
+                right_effort = 22.0 * error - 0.18 * data.qvel[pickup.master_dof]
+                data.qfrc_applied[pickup.master_dof] = np.clip(
+                    right_effort, -SERVO_TORQUE_LIMIT_NM, SERVO_TORQUE_LIMIT_NM
+                )
+                mujoco.mj_forward(model, data)
+                force, table = self._contacts(data, collisions)
+                left = np.all(force[:2] > MIN_CONTACT_N)
+                right = np.all(force[2:] > MIN_CONTACT_N)
+                both_hands += bool(left and right)
+                left_only += bool(left and np.all(force[2:] <= MIN_CONTACT_N))
+                table_samples += table
+                unsupported_samples += bool(not (left or right))
+                peak_force = max(peak_force, float(force.max()))
+                min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
+                relative = data.xmat[self.left_base].reshape(3, 3).T @ (
+                    data.xpos[self.cube_body] - data.xpos[self.left_base]
+                )
+                if step == 1:
+                    first_relative = relative
+                max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
+                if collisions or table or not (left or right):
+                    break
+                mujoco.mj_step(model, data)
+                if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
+                    raise RuntimeError(f"invalid simulation acceleration in {label}")
+            command = goal if step == samples else target
+            phases[label] = {
+                "samples": step,
+                "four_tip_samples": both_hands,
+                "left_only_samples": left_only,
+                "table_samples": table_samples,
+                "no_bilateral_hand_samples": unsupported_samples,
+                "min_cube_height_world_m": min_height,
+                "final_cube_position_world_m": data.qpos[pickup.cube_qpos : pickup.cube_qpos + 3].tolist(),
+                "peak_fingertip_normal_force_n": peak_force,
+                "max_cube_displacement_in_left_wrist_m": max_slip,
+                "collision_pairs": sorted(collisions),
+            }
+            if collisions or table_samples:
+                raise ValueError(f"{label}_collision_or_table_contact")
+            if unsupported_samples:
+                raise ValueError(f"{label}_lost_bilateral_support")
+
+        def observe(renderer, label):
+            mujoco.mj_forward(model, data)
+            views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+            result = RGBDFaceletDecoder().decode_multiview(views)
+            observations[label] = {
+                "time_s": data.time,
+                "status": result.status,
+                "reason": result.reason,
+                "center_world_m": result.cube_center_world,
+                "partial_facelets": result.partial_facelets,
+            }
+            return result
+
+        try:
+            goal = command.copy()
+            goal[self.left_qpos] = LEFT_PREGRASP_RAD
+            advance("left_pregrasp", 1.4, goal)
+            with mujoco.Renderer(model, height=480, width=640) as renderer:
+                vision = observe(renderer, "left_pregrasp")
+                if vision.cube_center_world is None or vision.cube_rotation_world is None:
+                    raise ValueError("left_pregrasp_cube_pose_unavailable")
+                closing = -np.asarray(vision.cube_rotation_world)[:, 2]
+                forward = np.array([1., 0., 0.])
+                approach = forward - closing * np.dot(closing, forward)
+                norm = np.linalg.norm(approach)
+                if norm < 0.3:
+                    raise ValueError("held_cube_orientation_outside_handoff_workspace")
+                approach /= norm
+                orientation = np.column_stack((np.cross(closing, approach), closing, approach))
+                position = np.asarray(vision.cube_center_world) - 0.164 * approach
+                proxy = copy(data)
+                proxy.qpos[pickup.cube_qpos : pickup.cube_qpos + 7] = [
+                    *vision.cube_center_world,
+                    *np.roll(Rotation.from_matrix(vision.cube_rotation_world).as_quat(), 1),
+                ]
+                grasp = _solve_wrist(
+                    model, proxy, self.left_arm, self.left_base, position, orientation, LEFT_GRASP_SEED_RAD
+                )
+                if not self._left_path_clear(proxy, data.qpos[self.left_qpos], grasp):
+                    raise ValueError("left_grasp_path_blocked")
+                goal = command.copy()
+                goal[self.left_qpos] = grasp
+                advance("left_approach", 0.8, goal)
+                goal = command.copy()
+                goal[self.left_jaw] = SERVO_CLOSE_RAD
+                advance("left_close", 1.0, goal)
+                advance("shared_hold", 0.4, goal)
+                overlap = phases["shared_hold"]
+                if overlap["four_tip_samples"] != overlap["samples"]:
+                    raise ValueError("left_hand_contact_not_confirmed")
+
+                proxy = copy(data)
+                mujoco.mj_kinematics(model, proxy)
+                right_rotation = proxy.xmat[pickup.base].reshape(3, 3).copy()
+                retreat = proxy.xpos[pickup.base] - 0.065 * right_rotation[:, 2]
+                right_target = _solve_wrist(
+                    model, proxy, pickup.arm_ids, pickup.base, retreat, right_rotation, command[right_qpos]
+                )
+                goal = command.copy()
+                goal[pickup.master_qpos] = OPEN_ANGLE_RAD
+                advance("right_release", 0.6, goal)
+                goal = command.copy()
+                goal[right_qpos] = right_target
+                advance("right_retreat", 0.7, goal)
+                advance("left_hold", 0.8, goal)
+                observe(renderer, "left_hold")
+                for phase in ("right_retreat", "left_hold"):
+                    evidence = phases[phase]
+                    if evidence["left_only_samples"] != evidence["samples"]:
+                        raise ValueError("left_hand_hold_not_confirmed")
+        except ValueError as error:
+            return {
+                "handoff_succeeded": False, "reason": str(error), "phases": phases,
+                "observations": observations,
+            }
+
+        return {
+            "handoff_succeeded": True,
+            "pre_handoff_cube_height_world_m": initial_height,
+            "phases": phases,
+            "observations": observations,
+        }
+
+    def _contacts(self, data, collisions):
+        model, pickup = self.model, self.pickup
+        force = np.zeros(4)
+        wrench = np.zeros(6)
+        table = False
+        arm_geoms = self.left_geoms | self.right_geoms
+        for index in range(data.ncon):
+            first, second = map(int, data.contact[index].geom)
+            pair = {first, second}
+            if (
+                (pair & self.left_geoms and pair & self.right_geoms)
+                or (pickup.table_geom in pair and pair & arm_geoms)
+                or (pickup.cube_geom in pair and pair & self.gripper_bases)
+            ):
+                collisions.add("/".join(sorted(model.geom(i).name for i in pair)))
+            if pickup.cube_geom not in pair:
+                continue
+            other = second if first == pickup.cube_geom else first
+            if other == pickup.table_geom:
+                table = True
+            if other in self.tip_index:
+                mujoco.mj_contactForce(model, data, index, wrench)
+                force[self.tip_index[other]] += wrench[0]
+        return force, table
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scene", type=Path)
+    parser.add_argument("scenario_report", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    manifest = json.loads(args.scene.with_suffix(".json").read_text(encoding="utf-8"))
+    scenario = json.loads(args.scenario_report.read_text(encoding="utf-8"))
+    if any(scenario[key] != manifest[key] for key in ("mode", "seed", "facelets_urfdlb")):
+        parser.error("the wrist report does not match the scenario manifest")
+    center, rotation, reference = _target_pose(scenario)
+    checkpoint = None
+    if scenario["mode"] == "motion_then_stop":
+        checkpoint = _load_motion_checkpoint(args.scene, scenario, reference)
+    model = mujoco.MjModel.from_xml_path(str(args.scene))
+    pickup = GraspTrial(model)
+    configure_gripper_dynamics(model)
+    plan = pickup.plan(center, rotation, dynamic_arm=True)
+    handoff = HandoffTrial(pickup)
+    result = pickup.run(
+        plan, servo=True, dynamic_arm=True, cube_checkpoint=checkpoint, on_hold=handoff.run
+    )
+    result.update({
+        "scene_seed": scenario["seed"],
+        "scene_mode": scenario["mode"],
+        "pickup_observation_ref": reference,
+    })
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(result["handoff_succeeded"], result.get("reason", "left hand held the cube after the right hand retreated"))
+    if not result["handoff_succeeded"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

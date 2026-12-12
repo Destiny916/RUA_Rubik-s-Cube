@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from hashlib import sha256
 import json
 import math
@@ -63,6 +64,16 @@ def _load_motion_checkpoint(
     if not np.isclose(np.linalg.norm(qpos[3:]), 1.0, atol=1e-6):
         raise ValueError("invalid cube checkpoint orientation")
     return qpos, qvel
+
+
+def configure_gripper_dynamics(model: mujoco.MjModel) -> None:
+    """Set the integration and reflected joint properties for the servo trials."""
+    model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    model.opt.timestep = 0.001
+    finger_dofs = [model.jnt_dofadr[i] for i in range(model.njnt) if "_gripper_" in model.joint(i).name]
+    model.dof_armature[finger_dofs] = 0.001
+    model.dof_damping[finger_dofs] = 0.03
+    mujoco.mj_setConst(model, mujoco.MjData(model))
 
 
 class GraspTrial:
@@ -195,7 +206,10 @@ class GraspTrial:
         servo: bool,
         dynamic_arm: bool = False,
         cube_checkpoint: tuple[np.ndarray, np.ndarray] | None = None,
+        on_hold: Callable[[mujoco.MjData, np.ndarray], dict] | None = None,
     ) -> dict:
+        if on_hold is not None and not dynamic_arm:
+            raise ValueError("a held-cube continuation requires dynamic arm control")
         model = self.model
         data = mujoco.MjData(model)
         data.qpos[:] = self.home.qpos
@@ -302,6 +316,17 @@ class GraspTrial:
                 "arm_table_contact_geoms": sorted(arm_table_contacts),
             }
             start_arm, start_angle = goal, angle
+            if label == "hold" and on_hold is not None:
+                height_gain = position[2] - phases["approach"]["position_world_m"][2]
+                if (
+                    height_gain < 0.035
+                    or bilateral_samples != steps
+                    or table_samples
+                    or arm_table_contacts
+                    or "gripper_r_base_link_collision" in cube_contact_geoms
+                ):
+                    return {"handoff_succeeded": False, "reason": "right_arm_pickup_not_stable"}
+                return on_hold(data, command)
 
         height_gain = phases["hold"]["position_world_m"][2] - phases["approach"]["position_world_m"][2]
         hold, retreat = phases["hold"], phases["retreat"]
@@ -411,12 +436,7 @@ def main() -> None:
 
     # Keep the original contact meshes and mimic equalities. Add explicit
     # reflected inertia and damping to stabilize the torque-limited comparison.
-    model.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    model.opt.timestep = 0.001
-    finger_dofs = [model.jnt_dofadr[i] for i in range(model.njnt) if "_gripper_" in model.joint(i).name]
-    model.dof_armature[finger_dofs] = 0.001
-    model.dof_damping[finger_dofs] = 0.03
-    mujoco.mj_setConst(model, mujoco.MjData(model))
+    configure_gripper_dynamics(model)
     if not motion:
         result["torque_trial"] = trial.run(plan, servo=True)
     dynamic_plan = trial.plan(center, rotation, dynamic_arm=True)

@@ -65,7 +65,7 @@ def _capture_wrist_views(
     model: mujoco.MjModel,
     data: mujoco.MjData,
     renderer: mujoco.Renderer,
-    output: Path,
+    output: Path | None,
     timestamp: float,
 ):
     views = []
@@ -79,8 +79,9 @@ def _capture_wrist_views(
             depth = renderer.render()
         finally:
             renderer.disable_depth_rendering()
-        Image.fromarray(rgb).save(output / f"{name}_{timestamp:05.2f}.png")
-        np.save(output / f"{name}_{timestamp:05.2f}_depth.npy", depth)
+        if output is not None:
+            Image.fromarray(rgb).save(output / f"{name}_{timestamp:05.2f}.png")
+            np.save(output / f"{name}_{timestamp:05.2f}_depth.npy", depth)
         image_shapes[name] = {"rgb": list(rgb.shape), "depth": list(depth.shape)}
         views.append((
             rgb, depth, math.radians(model.cam_fovy[camera.id]),
