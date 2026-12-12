@@ -283,6 +283,17 @@ WSL 使用 Linux 虚拟环境和生成于 WSL 的场景 XML，设置 `MUJOCO_GL=
 Windows 与 WSL Ubuntu 24.04.5 EGL 均完成张爪和退让。两端张爪期间桌面支撑为 700/700，退让期间为 900/900。末帧魔方中心高约 0.75248 m，无夹指接触。最终 54 格与转后状态一致，两端 pytest 各通过 262 项。运动 seed 123 的放置接近轨迹仍待验证。
 
 
+## 持件补拍与回位
+
+使用 `python -m scripts.run_g2_layered_tabletop <场景.xml> --inspect-held --output <报告.json>`。低位交接后，左臂移动魔方露出新的贴纸区域。程序用新双腕 RGB-D 帧读取贴纸，复核与初次读取重叠的面片，随后用双腕 RGB-D 验证回位。回位门槛为 4 mm 和 5°，最多校正两次。
+
+| 场景 | 初始到合并的面片数 | Windows 回位误差 | WSL Ubuntu 24.04.5 EGL 回位误差 |
+|---|---:|---:|---:|
+| 静止 seed 41 | 18 到 27 | 0.64 mm、1.32° | 0.70 mm、1.26° |
+| 运动后停止 seed 123 | 26 到 27 | 0.73 mm、4.25° | 0.69 mm、4.07° |
+
+四次运行补拍与回位期间均持续由左手双指夹持且无桌面接触。该命令验证一次补拍与回位，五面完整读取和第六面补读仍待接入。Windows 和 WSL 各通过 264 项 pytest。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
