@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from cube_facelets_vision import RGBDFaceletDecoder, _PlaneGroup, _Sticker
+from cube_facelets_vision import RGBDCubePoseTracker, RGBDFaceletDecoder, _PlaneGroup, _Sticker
+from rua_planner import SkillCommand
+from rua_runtime import CubeTaskRuntime, RuntimePhase, SkillExecutionResult
 from scripts.create_mujoco_scene import create_scene
 
 
@@ -178,6 +180,155 @@ def test_motion_then_stop_render_decodes_only_the_stationary_final_observation(t
 
     _assert_visible_facelets_match_oracle(last_result, oracle["facelets_urfdlb"])
     renderer.close()
+
+
+def test_visual_pose_tracker_gates_grasp_after_motion_and_visibility_loss(tmp_path):
+    robot = tmp_path / "camera_rig.xml"
+    _create_camera_rig(robot)
+    scene = tmp_path / "cube_scene.xml"
+    oracle = create_scene(
+        robot,
+        scene,
+        mode="motion_then_stop",
+        seed=3,
+        table_center=(0.9, 0.0, 0.69),
+        cube_region=(0.87, 0.87, 0.0, 0.0),
+    )
+    model = mujoco.MjModel.from_xml_path(str(scene))
+    data = mujoco.MjData(model)
+    joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rubiks_cube_free")
+    qpos = model.jnt_qposadr[joint]
+    center = np.array(oracle["cube_initial_position_world_m"])
+    yaw = oracle["cube_initial_yaw_rad"]
+    dx, dyaw = 0.02, 0.20
+    tracker = RGBDCubePoseTracker()
+
+    class TrackPlanner:
+        def plan(self, context):
+            return SkillCommand("visual-test", "track_cube_until_stable", {"scenario_mode": "motion_then_stop"})
+
+    class TrackExecutor:
+        report = None
+
+        def execute(self, command):
+            assert command.skill == "track_cube_until_stable"
+            return SkillExecutionResult(True, "target_reported", target_report=self.report)
+
+    executor = TrackExecutor()
+    runtime = CubeTaskRuntime(
+        planner=TrackPlanner(),
+        executor=executor,
+        task_id="visual-test",
+        objective="solve_cube",
+        scenario_mode="motion_then_stop",
+    )
+
+    with mujoco.Renderer(model, height=480, width=640) as renderer:
+        def capture(timestamp, dx=0.0, dyaw=0.0, *, occluded=False):
+            data.qpos[qpos : qpos + 3] = center + (dx, 0.0, 0.0)
+            data.qpos[qpos + 3 : qpos + 7] = (
+                math.cos((yaw + dyaw) / 2), 0.0, 0.0, math.sin((yaw + dyaw) / 2)
+            )
+            mujoco.mj_forward(model, data)
+            observations = _render_stereo(model, data, renderer)
+            if occluded:
+                observations = [
+                    (np.zeros_like(rgb), depth, fovy, position, orientation)
+                    for rgb, depth, fovy, position, orientation in observations
+                ]
+            return tracker.observe(
+                observations,
+                timestamp_s=timestamp,
+                observation_ref=f"visual-{timestamp}",
+                target_id="cube-1",
+            )
+
+        for timestamp in (0.0, 0.25, 0.5):
+            executor.report = capture(timestamp)
+            assert executor.report["tracked"] is True
+            assert runtime.step().phase_after is RuntimePhase.TRACK
+        assert executor.report["stable_duration_s"] == 0.5
+
+        moved = capture(0.75, dx, dyaw)
+        assert moved["tracked"] is True, moved
+        assert moved["linear_speed_m_s"] == pytest.approx(dx / 0.25, abs=0.03)
+        assert moved["angular_speed_rad_s"] == pytest.approx(dyaw / 0.25, abs=0.08)
+        assert moved["stable_duration_s"] == 0.0
+        pose = moved["target_pose_world"]
+        assert pose["position"] == pytest.approx(center + (dx, 0.0, 0.0), abs=0.006)
+        expected = Rotation.from_euler("z", yaw + dyaw)
+        observed = Rotation.from_quat(pose["orientation_xyzw"])
+        assert (expected.inv() * observed).magnitude() < 0.06
+        executor.report = moved
+        assert runtime.step().phase_after is RuntimePhase.TRACK
+
+        executor.report = capture(1.0, dx, dyaw)
+        assert executor.report["stable_duration_s"] == 0.25
+        assert runtime.step().phase_after is RuntimePhase.TRACK
+
+        executor.report = capture(1.25, dx, dyaw, occluded=True)
+        assert executor.report["tracked"] is False
+        assert executor.report["target_pose_world"] is None
+        assert runtime.step().phase_after is RuntimePhase.TRACK
+
+        for timestamp in (1.5, 1.75, 2.0, 2.25, 2.5):
+            executor.report = capture(timestamp, dx, dyaw)
+            expected_phase = RuntimePhase.GRASP if timestamp == 2.5 else RuntimePhase.TRACK
+            assert runtime.step().phase_after is expected_phase
+            assert executor.report["stable_duration_s"] == timestamp - 1.5
+        assert runtime.stable_target_id == "cube-1"
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    ("replay", "out_of_order", "frame_gap", "new_target", "no_frames", "low_coverage"),
+)
+def test_pose_tracker_starts_a_new_still_window_after_interruption(monkeypatch, interruption):
+    center = (0.0, 0.0, 0.0)
+    _, result = _decode_plane_groups(
+        monkeypatch, [_plane_group("U", (0, 0, 1), center), _plane_group("L", (0, 1, 0), center)]
+    )
+    tracker = RGBDCubePoseTracker()
+    decoded = result
+    monkeypatch.setattr(tracker.decoder, "decode_multiview", lambda observations: decoded)
+
+    def observe(timestamp, ref, target_id="cube-1", *, missing=False):
+        return tracker.observe(
+            [] if missing else [None],
+            timestamp_s=timestamp,
+            observation_ref=ref,
+            target_id=target_id,
+        )
+
+    assert observe(0.0, "frame-0")["linear_speed_m_s"] is None
+    assert observe(0.25, "frame-1")["stable_duration_s"] == 0.25
+    target_id = "cube-1"
+    match interruption:
+        case "replay":
+            interrupted = observe(0.5, "frame-0")
+            assert interrupted["reason"] == "replayed_observation"
+        case "out_of_order":
+            interrupted = observe(0.1, "frame-2")
+            assert interrupted["reason"] == "invalid_capture_timestamp"
+        case "frame_gap":
+            interrupted = observe(1.0, "frame-2")
+        case "new_target":
+            target_id = "cube-2"
+            interrupted = observe(0.5, "frame-2", target_id)
+        case "no_frames":
+            interrupted = observe(0.5, "frame-2", missing=True)
+            assert interrupted["reason"] == "no_rgbd_observation"
+        case "low_coverage":
+            decoded = replace(result, visible_faces=(replace(result.visible_faces[0], confidence=0.20),))
+            interrupted = observe(0.5, "frame-2")
+            assert interrupted["reason"] == "low_face_coverage"
+            decoded = result
+    assert interrupted["stable_duration_s"] == 0.0
+    assert interrupted["angular_speed_rad_s"] is None
+    next_timestamp = 1.25 if interruption == "frame_gap" else 0.75
+    continued_duration = 0.25 if interruption in {"frame_gap", "new_target"} else 0.0
+    assert observe(next_timestamp, "frame-3", target_id)["stable_duration_s"] == continued_duration
+    assert observe(next_timestamp + 0.25, "frame-4", target_id)["stable_duration_s"] == continued_duration + 0.25
 
 
 def test_single_face_view_requests_reorientation_without_guessing(tmp_path):

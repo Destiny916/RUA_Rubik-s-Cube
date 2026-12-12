@@ -158,13 +158,31 @@ def test_detector_finds_cube_in_rendered_mujoco_rgbd_stream(tmp_path, mode, move
         cube_region=DEFAULT_CUBE_REGION,
     )
     output = tmp_path / "rendered_observations"
-    run_scenario(
+    scenario_report = run_scenario(
         scene,
         output_dir=output,
         move_duration=move_duration,
         settle_duration=1.2,
         observation_hz=5.0,
     )
+
+    visual_rows = scenario_report["observations"]
+    final_target = visual_rows[-1]["target_report"]
+    assert len({row["target_report"]["observation_ref"] for row in visual_rows}) == len(visual_rows)
+    if mode == "stationary_random":
+        assert final_target["tracked"]
+        assert final_target["stable_duration_s"] >= 0.8
+        assert final_target["target_pose_world"]["position"] == pytest.approx(
+            visual_rows[-1]["cube_position_world_m"], abs=0.008
+        )
+    else:
+        # This camera rig only sees one usable face after motion. The pose
+        # gate must stay closed even when the simulator oracle sees stillness.
+        assert scenario_report["stable_at_end"]
+        assert final_target["reason"] == "fewer_than_two_oriented_faces"
+        assert not final_target["tracked"]
+        assert final_target["target_pose_world"] is None
+        assert all(row["target_report"]["stable_duration_s"] < 0.8 for row in visual_rows)
 
     model = mujoco.MjModel.from_xml_path(str(scene))
     data = mujoco.MjData(model)

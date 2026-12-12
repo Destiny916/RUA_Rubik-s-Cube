@@ -84,6 +84,12 @@ New-Item -ItemType Directory -Force $build | Out-Null
 - Fixture 从 MuJoCo body pose 导出状态面片用于仿真 oracle；这不是相机 observation。伺服达到目标角度前若超出步数上限，fixture 会尝试将 carrier 回零后重新锚定。回滚失败，或转动后的 cubie/贴纸/facelet 状态与预测值不一致时，标记 `requires_reset`，阻止继续动作和 canonical 状态查询，直到调用 `reset()`。
 - 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL 全量测试均为 260 passed，两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
 
+## 双腕 RGB-D 静止判定
+
+场景执行器从同一个 MuJoCo 状态渲染左右腕 RGB 与深度，通过相机世界位姿还原魔方中心和朝向。每帧在 `scenario_report.json` 中带有 `target_report`，其中记录图像证据生成的位姿、置信度、相邻帧速度和连续静止时长。顶层 `stable_at_end` 及每帧的 `stable` 保留为物理状态对照。姿态无法消歧、可见性不足、目标变化或观测不连续时，视觉静止窗口会重新计时。
+
+在实际 G2 MJCF 的固定腕位上，Windows 静止场景（seed 41）从 0.8 s 起满足 RUA 默认的 0.8 s 静止时长。WSL EGL 运动后停止场景（seed 123）的移动区间为 0–1.5 s，期间报告的视觉静止时长始终为零。停止后的第一个完整达到阈值的采样为 2.5 s。另有相机夹具的回归场景在物理停止后只剩一面可解，跟踪器保留未跟踪报告。RUA 的阶段切换在使用 MuJoCo 双 RGB-D 渲染输入和测试执行器的用例中通过。
+
 ## Ominipicker 闭环扫角
 
 使用 `simulation` 环境，在项目根目录对转换后的 G2 MJCF 运行：

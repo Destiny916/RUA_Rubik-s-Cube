@@ -13,6 +13,8 @@ import mujoco
 import numpy as np
 from PIL import Image
 
+from cube_facelets_vision import RGBDCubePoseTracker
+
 try:
     from .convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _set_initial_joint_positions
 except ImportError:
@@ -58,15 +60,32 @@ def _interpolate_pose(waypoints: list[tuple[float, float, float, float]], time: 
     return np.array([last[1], last[2], z]), last[3]
 
 
-def _render(renderer: mujoco.Renderer, data: mujoco.MjData, camera_name: str, output: Path, timestamp: float):
-    renderer.update_scene(data, camera=camera_name)
-    rgb = renderer.render()
-    Image.fromarray(rgb).save(output / f"{camera_name}_{timestamp:05.2f}.png")
-    renderer.enable_depth_rendering()
-    depth = renderer.render()
-    renderer.disable_depth_rendering()
-    np.save(output / f"{camera_name}_{timestamp:05.2f}_depth.npy", depth)
-    return {"rgb": list(rgb.shape), "depth": list(depth.shape)}
+def _capture_wrist_views(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    renderer: mujoco.Renderer,
+    output: Path,
+    timestamp: float,
+):
+    views = []
+    image_shapes = {}
+    for name in ("wrist_left_rgbd", "wrist_right_rgbd"):
+        camera = model.camera(name)
+        renderer.update_scene(data, camera=camera.id)
+        rgb = renderer.render()
+        renderer.enable_depth_rendering()
+        try:
+            depth = renderer.render()
+        finally:
+            renderer.disable_depth_rendering()
+        Image.fromarray(rgb).save(output / f"{name}_{timestamp:05.2f}.png")
+        np.save(output / f"{name}_{timestamp:05.2f}_depth.npy", depth)
+        image_shapes[name] = {"rgb": list(rgb.shape), "depth": list(depth.shape)}
+        views.append((
+            rgb, depth, math.radians(model.cam_fovy[camera.id]),
+            tuple(data.cam_xpos[camera.id]), data.cam_xmat[camera.id].reshape(3, 3).copy(),
+        ))
+    return views, image_shapes
 
 
 def run_scenario(
@@ -94,7 +113,6 @@ def run_scenario(
     mujoco.mj_forward(model, data)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    renderer = mujoco.Renderer(model, height=480, width=640)
     step = float(model.opt.timestep)
     observation_interval = 1.0 / observation_hz
     report_rows = []
@@ -103,6 +121,20 @@ def run_scenario(
     last_pose_time = None
     stability_window = deque()
     image_shapes = {}
+    renderer = mujoco.Renderer(model, height=480, width=640)
+    tracker = RGBDCubePoseTracker()
+
+    def record(row: dict, time: float) -> None:
+        nonlocal image_shapes, last_observation
+        views, image_shapes = _capture_wrist_views(model, data, renderer, output_dir, time)
+        row["target_report"] = tracker.observe(
+            views,
+            timestamp_s=time,
+            target_id="tabletop-cube",
+            observation_ref=f"wrist-rgbd-{len(report_rows):06d}",
+        )
+        report_rows.append(row)
+        last_observation = time
 
     if manifest["mode"] == "motion_then_stop":
         waypoints = _make_waypoints(manifest, move_duration, int(manifest["seed"]))
@@ -120,10 +152,7 @@ def run_scenario(
                     "angular_speed_rad_s": None,
                     "stable": False,
                 }
-                for camera_name in ("wrist_left_rgbd", "wrist_right_rgbd"):
-                    image_shapes[camera_name] = _render(renderer, data, camera_name, output_dir, time)
-                report_rows.append(row)
-                last_observation = time
+                record(row, time)
 
     final_position = data.qpos[cube_qpos : cube_qpos + 3].copy()
     final_yaw = yaw
@@ -167,10 +196,8 @@ def run_scenario(
             "angular_speed_rad_s": angular_speed,
             "stable": stable,
         }
-        for camera_name in ("wrist_left_rgbd", "wrist_right_rgbd"):
-            image_shapes[camera_name] = _render(renderer, data, camera_name, output_dir, time)
-        report_rows.append(row)
-        last_observation = time
+        mujoco.mj_forward(model, data)
+        record(row, time)
 
     renderer.close()
     final = {

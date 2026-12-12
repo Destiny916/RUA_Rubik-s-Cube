@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import combinations
+from math import isfinite
 
 import cv2
 import numpy as np
@@ -29,6 +30,7 @@ FACE_AXIS = {
 }
 # Two wrist cameras can each contribute candidates for the six canonical faces.
 _MAX_ORIENTATION_CANDIDATES = 2 * len(FACES)
+RGBDObservation = tuple[np.ndarray, np.ndarray, float, tuple[float, float, float], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,139 @@ class FaceletVisionResult:
     cube_center_world: tuple[float, float, float] | None
     cube_rotation_world: tuple[tuple[float, float, float], ...] | None
     reason: str | None
+
+
+@dataclass(frozen=True)
+class _PoseSample:
+    target_id: str
+    timestamp_s: float
+    center_world: np.ndarray
+    rotation_world: np.ndarray
+
+
+class RGBDCubePoseTracker:
+    """Build RUA target reports from calibrated RGB-D frames of a single cube.
+
+    Supply one synchronized camera bundle per capture, with calibration in a
+    common world frame, an increasing capture timestamp in seconds, and a
+    unique observation reference. The caller owns target identity and must
+    supply a different ID if the physical cube changes. A tracker lives for
+    one task. Confidence is the lowest observed face's sticker coverage.
+    """
+
+    def __init__(
+        self,
+        *,
+        decoder: RGBDFaceletDecoder | None = None,
+        minimum_target_confidence: float = 0.25,
+        maximum_linear_speed_m_s: float = 0.01,
+        maximum_angular_speed_rad_s: float = 0.08,
+        maximum_frame_gap_s: float = 0.25,
+    ):
+        if not 0 <= minimum_target_confidence <= 1:
+            raise ValueError("minimum_target_confidence must be between zero and one")
+        for name, value in (
+            ("maximum_linear_speed_m_s", maximum_linear_speed_m_s),
+            ("maximum_angular_speed_rad_s", maximum_angular_speed_rad_s),
+            ("maximum_frame_gap_s", maximum_frame_gap_s),
+        ):
+            if not isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be positive and finite")
+        self.decoder = RGBDFaceletDecoder() if decoder is None else decoder
+        self.minimum_target_confidence = minimum_target_confidence
+        self.maximum_linear_speed_m_s = maximum_linear_speed_m_s
+        self.maximum_angular_speed_rad_s = maximum_angular_speed_rad_s
+        self.maximum_frame_gap_s = maximum_frame_gap_s
+        self._seen_refs: set[str] = set()
+        self._latest_timestamp_s = float("-inf")
+        self._previous: _PoseSample | None = None
+        self._stable_since_s: float | None = None
+
+    def observe(
+        self,
+        observations: list[RGBDObservation],
+        *,
+        timestamp_s: float,
+        observation_ref: str,
+        target_id: str,
+    ) -> dict:
+        """Report the current pose and the duration of consecutive still intervals.
+
+        An empty bundle signals lost visibility. An initial or reacquired pose
+        has unknown speeds until the next valid sample. The runtime applies its
+        required still duration before permitting a grasp.
+        """
+        report = {
+            "tracked": False,
+            "target_id": target_id,
+            "observation_ref": observation_ref,
+            "confidence": 0.0,
+            "target_pose_world": None,
+            "linear_speed_m_s": None,
+            "angular_speed_rad_s": None,
+            "stable_duration_s": 0.0,
+        }
+        # Only a successful, timely pose sample may restore this window.
+        previous, self._previous = self._previous, None
+        stable_since_s, self._stable_since_s = self._stable_since_s, None
+        if not observation_ref.strip() or not target_id.strip():
+            raise ValueError("target_id and observation_ref are required")
+        replayed = observation_ref in self._seen_refs
+        self._seen_refs.add(observation_ref)
+        if replayed:
+            return dict(report, reason="replayed_observation")
+        if not isfinite(timestamp_s) or timestamp_s <= self._latest_timestamp_s:
+            return dict(report, reason="invalid_capture_timestamp")
+        self._latest_timestamp_s = timestamp_s
+        if not observations:
+            return dict(report, reason="no_rgbd_observation")
+
+        # Table constraints can hide vertical motion and are for facelet reads.
+        result = self.decoder.decode_multiview(observations)
+        if (
+            result.status != "partial_faces"
+            or not result.visible_faces
+            or result.cube_center_world is None
+            or result.cube_rotation_world is None
+        ):
+            return dict(report, reason=result.reason or "cube_pose_unavailable")
+        center = np.asarray(result.cube_center_world, dtype=np.float64)
+        rotation = np.asarray(result.cube_rotation_world, dtype=np.float64)
+        confidence = min(face.confidence for face in result.visible_faces)
+        if not np.all(np.isfinite(center)) or not np.all(np.isfinite(rotation)):
+            return dict(report, reason="cube_pose_unavailable")
+        if confidence < self.minimum_target_confidence:
+            return dict(report, confidence=confidence, reason="low_face_coverage")
+
+        rotation_vector = cv2.Rodrigues(rotation)[0].ravel()
+        half_angle = np.linalg.norm(rotation_vector) / 2
+        orientation_xyzw = np.append(
+            0.5 * np.sinc(half_angle / np.pi) * rotation_vector, np.cos(half_angle)
+        )
+        report.update(
+            tracked=True,
+            confidence=confidence,
+            target_pose_world={"position": center.tolist(), "orientation_xyzw": orientation_xyzw.tolist()},
+        )
+        self._previous = _PoseSample(target_id, timestamp_s, center, rotation)
+        if previous is None or previous.target_id != target_id:
+            return report
+        elapsed_s = timestamp_s - previous.timestamp_s
+        if elapsed_s > self.maximum_frame_gap_s:
+            return report
+
+        linear_speed = float(np.linalg.norm(center - previous.center_world) / elapsed_s)
+        relative = previous.rotation_world.T @ rotation
+        skew_vector = np.array(
+            (relative[2, 1] - relative[1, 2], relative[0, 2] - relative[2, 0], relative[1, 0] - relative[0, 1])
+        )
+        angle = np.arctan2(np.linalg.norm(skew_vector), np.trace(relative) - 1)
+        angular_speed = float(angle / elapsed_s)
+        report.update(linear_speed_m_s=linear_speed, angular_speed_rad_s=angular_speed)
+        if linear_speed <= self.maximum_linear_speed_m_s and angular_speed <= self.maximum_angular_speed_rad_s:
+            self._stable_since_s = previous.timestamp_s if stable_since_s is None else stable_since_s
+            report["stable_duration_s"] = timestamp_s - self._stable_since_s
+        return report
 
 
 @dataclass(frozen=True)
@@ -127,9 +262,7 @@ class RGBDFaceletDecoder:
 
     def decode_multiview(
         self,
-        observations: list[
-            tuple[np.ndarray, np.ndarray, float, tuple[float, float, float], np.ndarray]
-        ],
+        observations: list[RGBDObservation],
         *,
         table_plane_world: tuple[tuple[float, float, float], float] | None = None,
     ) -> FaceletVisionResult:
