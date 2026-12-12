@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from copy import copy
 import json
+import math
 from pathlib import Path
 
 import mujoco
@@ -27,6 +28,12 @@ from scripts.run_mujoco_scenario import _capture_wrist_views
 
 LEFT_PREGRASP_RAD = np.array([0.528648, -1.690654, -0.402450, -1.422019, -0.745418, 0.349823, 1.291395])
 LEFT_GRASP_SEED_RAD = np.array([0.350495, -1.715382, -0.343869, -1.099942, -0.881283, 0.168568, 1.140911])
+# Each approach pairs a viewing position with a tested left-wrist orientation.
+LEFT_APPROACHES = {
+    "nominal": ((0.0, 0.0, 0.0), 0.0, 0.164),
+    "lower": ((-0.030, 0.040, 0.035), math.radians(20.0), 0.164),
+    "higher": ((-0.030, 0.040, 0.050), math.radians(24.0), 0.167),
+}
 MIN_CONTACT_N = 0.1
 
 
@@ -59,9 +66,12 @@ def _solve_wrist(model, proxy, joints, wrist, position, orientation, seed):
 class HandoffTrial:
     """Continue a verified pickup in the same simulation without resetting the cube."""
 
-    def __init__(self, pickup: GraspTrial):
+    def __init__(self, pickup: GraspTrial, preferred_observation: str = "nominal"):
         self.pickup = pickup
         self.model = pickup.model
+        self.observation_order = (
+            preferred_observation, *(name for name in LEFT_APPROACHES if name != preferred_observation)
+        )
         model = self.model
         self.left_arm = [model.joint(f"idx{21 + i}_arm_l_joint{i + 1}").id for i in range(7)]
         self.left_qpos = model.jnt_qposadr[self.left_arm]
@@ -91,6 +101,46 @@ class HandoffTrial:
                 return False
         return True
 
+    def _plan_left_observation(self, proxy, offset):
+        start = proxy.qpos[self.left_qpos].copy()
+        pregrasp = LEFT_PREGRASP_RAD
+        if any(offset):
+            proxy.qpos[self.left_qpos] = LEFT_PREGRASP_RAD
+            mujoco.mj_kinematics(self.model, proxy)
+            position = proxy.xpos[self.left_base] + offset
+            orientation = proxy.xmat[self.left_base].reshape(3, 3).copy()
+            pregrasp = _solve_wrist(
+                self.model, proxy, self.left_arm, self.left_base, position, orientation, LEFT_PREGRASP_RAD
+            )
+        if not self._left_path_clear(proxy, start, pregrasp):
+            raise ValueError("left_observation_path_blocked")
+        return pregrasp
+
+    def _plan_left_grasp(self, data, vision, heading, standoff):
+        if vision.cube_center_world is None or vision.cube_rotation_world is None:
+            raise ValueError("left_pregrasp_cube_pose_unavailable")
+        closing = -np.asarray(vision.cube_rotation_world)[:, 2]
+        forward = np.array([math.cos(heading), math.sin(heading), 0.0])
+        approach = forward - closing * np.dot(closing, forward)
+        norm = np.linalg.norm(approach)
+        if norm < 0.3:
+            raise ValueError("held_cube_orientation_outside_handoff_workspace")
+        approach /= norm
+        orientation = np.column_stack((np.cross(closing, approach), closing, approach))
+        position = np.asarray(vision.cube_center_world) - standoff * approach
+        proxy = copy(data)
+        cube_qpos = self.pickup.cube_qpos
+        proxy.qpos[cube_qpos : cube_qpos + 7] = [
+            *vision.cube_center_world,
+            *np.roll(Rotation.from_matrix(vision.cube_rotation_world).as_quat(), 1),
+        ]
+        grasp = _solve_wrist(
+            self.model, proxy, self.left_arm, self.left_base, position, orientation, LEFT_GRASP_SEED_RAD
+        )
+        if not self._left_path_clear(proxy, data.qpos[self.left_qpos], grasp):
+            raise ValueError("left_grasp_path_blocked")
+        return grasp
+
     def run(self, data: mujoco.MjData, command: np.ndarray) -> dict:
         model, pickup = self.model, self.pickup
         right_qpos = pickup.arm_qpos
@@ -103,13 +153,9 @@ class HandoffTrial:
         actuator_joints = model.actuator_trnid[actuators, 0]
         actuator_qpos = model.jnt_qposadr[actuator_joints]
         actuator_dofs = model.jnt_dofadr[actuator_joints]
-        proxy = copy(data)
-        mujoco.mj_kinematics(model, proxy)
-        if not self._left_path_clear(proxy, data.qpos[self.left_qpos], LEFT_PREGRASP_RAD):
-            return {"handoff_succeeded": False, "reason": "left_observation_path_blocked"}
-
         phases = {}
         observations = {}
+        rejected_approaches = []
         initial_height = float(data.qpos[pickup.cube_qpos + 2])
 
         def advance(label, duration, goal):
@@ -183,32 +229,28 @@ class HandoffTrial:
             return result
 
         try:
-            goal = command.copy()
-            goal[self.left_qpos] = LEFT_PREGRASP_RAD
-            advance("left_pregrasp", 1.4, goal)
             with mujoco.Renderer(model, height=480, width=640) as renderer:
-                vision = observe(renderer, "left_pregrasp")
-                if vision.cube_center_world is None or vision.cube_rotation_world is None:
-                    raise ValueError("left_pregrasp_cube_pose_unavailable")
-                closing = -np.asarray(vision.cube_rotation_world)[:, 2]
-                forward = np.array([1., 0., 0.])
-                approach = forward - closing * np.dot(closing, forward)
-                norm = np.linalg.norm(approach)
-                if norm < 0.3:
-                    raise ValueError("held_cube_orientation_outside_handoff_workspace")
-                approach /= norm
-                orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-                position = np.asarray(vision.cube_center_world) - 0.164 * approach
-                proxy = copy(data)
-                proxy.qpos[pickup.cube_qpos : pickup.cube_qpos + 7] = [
-                    *vision.cube_center_world,
-                    *np.roll(Rotation.from_matrix(vision.cube_rotation_world).as_quat(), 1),
-                ]
-                grasp = _solve_wrist(
-                    model, proxy, self.left_arm, self.left_base, position, orientation, LEFT_GRASP_SEED_RAD
-                )
-                if not self._left_path_clear(proxy, data.qpos[self.left_qpos], grasp):
-                    raise ValueError("left_grasp_path_blocked")
+                for index, candidate in enumerate(self.observation_order):
+                    offset, heading, standoff = LEFT_APPROACHES[candidate]
+                    label = "left_pregrasp" if index == 0 else f"left_pregrasp_{index + 1}"
+                    try:
+                        pregrasp = self._plan_left_observation(copy(data), offset)
+                    except ValueError as error:
+                        rejected_approaches.append({"candidate": candidate, "reason": str(error)})
+                        continue
+                    goal = command.copy()
+                    goal[self.left_qpos] = pregrasp
+                    advance(label, 1.4, goal)
+                    vision = observe(renderer, label)
+                    try:
+                        grasp = self._plan_left_grasp(data, vision, heading, standoff)
+                    except ValueError as error:
+                        rejected_approaches.append({"candidate": candidate, "reason": str(error)})
+                        continue
+                    break
+                else:
+                    raise ValueError("no_clear_left_approach_with_cube_pose")
+
                 goal = command.copy()
                 goal[self.left_qpos] = grasp
                 advance("left_approach", 0.8, goal)
@@ -242,12 +284,17 @@ class HandoffTrial:
         except ValueError as error:
             return {
                 "handoff_succeeded": False, "reason": str(error), "phases": phases,
-                "observations": observations,
+                "observations": observations, "rejected_approaches": rejected_approaches,
             }
 
         return {
             "handoff_succeeded": True,
             "pre_handoff_cube_height_world_m": initial_height,
+            "left_observation_joint_target_rad": pregrasp.tolist(),
+            "left_approach_heading_rad": heading,
+            "left_grasp_standoff_m": standoff,
+            "left_observation_approach": candidate,
+            "rejected_approaches": rejected_approaches,
             "phases": phases,
             "observations": observations,
         }
@@ -283,6 +330,10 @@ def main() -> None:
     parser.add_argument("scene", type=Path)
     parser.add_argument("scenario_report", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--preferred-observation", choices=LEFT_APPROACHES, default="nominal",
+        help="Check this left-wrist observation pose first. All candidates still require clearance and RGB-D pose.",
+    )
     args = parser.parse_args()
     manifest = json.loads(args.scene.with_suffix(".json").read_text(encoding="utf-8"))
     scenario = json.loads(args.scenario_report.read_text(encoding="utf-8"))
@@ -296,7 +347,7 @@ def main() -> None:
     pickup = GraspTrial(model)
     configure_gripper_dynamics(model)
     plan = pickup.plan(center, rotation, dynamic_arm=True)
-    handoff = HandoffTrial(pickup)
+    handoff = HandoffTrial(pickup, args.preferred_observation)
     result = pickup.run(
         plan, servo=True, dynamic_arm=True, cube_checkpoint=checkpoint, on_hold=handoff.run
     )
