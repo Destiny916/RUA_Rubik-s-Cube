@@ -75,6 +75,7 @@ class HandoffTrial:
         self.observation_order = (
             preferred_observation, *(name for name in self.approaches if name != preferred_observation)
         )
+        self.observation_waypoints = ()
         model = self.model
         self.left_arm = [model.joint(f"idx{21 + i}_arm_l_joint{i + 1}").id for i in range(7)]
         self.left_qpos = model.jnt_qposadr[self.left_arm]
@@ -240,6 +241,12 @@ class HandoffTrial:
 
         try:
             with mujoco.Renderer(model, height=480, width=640) as renderer:
+                for index, offset in enumerate(self.observation_waypoints, 1):
+                    goal = command.copy()
+                    goal[self.left_qpos] = self._plan_left_observation(copy(data), offset)
+                    label = f"left_view_waypoint_{index}"
+                    advance(label, 1.4, goal)
+                    observe(renderer, label)
                 for index, candidate in enumerate(self.observation_order):
                     offset, heading, standoff = self.approaches[candidate]
                     label = "left_pregrasp" if index == 0 else f"left_pregrasp_{index + 1}"

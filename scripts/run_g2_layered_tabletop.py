@@ -33,7 +33,6 @@ TABLETOP_APPROACHES = {
 }
 
 
-
 # This pose exposes the side and top stickers during the seed-41 transfer.
 LOWER_LAYER_VIEW_RAD = np.array([
     0.565198990449132, -1.7142520149547718, -0.5035235388115201, -1.1612744982663656,
@@ -44,15 +43,29 @@ LOWER_LAYER_SEED_RAD = np.array([
     0.684847993096514, 1.008496939830567, 0.05640952855096069,
 ])
 
+# The moving seed-123 scenario leaves the cube rotated relative to the
+# stationary pickup. These are IK seeds and view waypoints for that workcell.
+MOTION_LOWER_LAYER_SEED_RAD = np.array([
+    -0.1588046364625488, -1.8772002597921165, 0.6446270042022834, -0.988680447970452,
+    -1.7157766730137285, 1.0121357855727293, 1.305730072506618,
+])
+MOTION_VIEW_WAYPOINTS_M = ((0.0, 0.04, 0.0), (-0.03, 0.0, 0.0), (-0.06, 0.04, 0.05))
+
 
 class LowerLayerHandoff(HandoffTrial):
     """Transfer the cube by its body and verify support with the layer unlocked."""
 
-    def __init__(self, pickup):
-        super().__init__(pickup, "nominal", approaches={
+    def __init__(self, pickup, *, motion=False):
+        approaches = {
+            "motion_lower_layer": ((-0.03, 0.04, 0.05), np.deg2rad(55.0), 0.167),
+        } if motion else {
             "nominal": LEFT_APPROACHES["nominal"],
             "lower_layer": (None, np.deg2rad(-30.0), 0.142),
-        })
+        }
+        super().__init__(pickup, next(iter(approaches)), approaches=approaches)
+        self.motion = motion
+        if motion:
+            self.observation_waypoints = MOTION_VIEW_WAYPOINTS_M
         self.layer = self.model.geom("layer_contact").id
         torso = {
             self.model.geom(name).id for name in (
@@ -81,18 +94,23 @@ class LowerLayerHandoff(HandoffTrial):
         center = np.asarray(vision.cube_center_world)
         rotation = np.asarray(vision.cube_rotation_world)
         closing = rotation[:, 0]
-        forward = np.array([np.cos(heading), np.sin(heading), -0.25])
+        if self.motion:
+            closing = -closing
+            tilt, layer_offset, seed = -0.29, 0.022, MOTION_LOWER_LAYER_SEED_RAD
+        else:
+            tilt, layer_offset, seed = -0.25, 0.025, LOWER_LAYER_SEED_RAD
+        forward = np.array([np.cos(heading), np.sin(heading), tilt])
         approach = forward - closing * np.dot(closing, forward)
         approach /= np.linalg.norm(approach)
         orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-        position = center - 0.025 * rotation[:, 2] - standoff * approach
+        position = center - layer_offset * rotation[:, 2] - standoff * approach
         proxy = copy(data)
         cube_qpos = self.pickup.cube_qpos
         proxy.qpos[cube_qpos : cube_qpos + 7] = [
             *center, *np.roll(Rotation.from_matrix(rotation).as_quat(), 1),
         ]
         grasp = _solve_wrist(
-            self.model, proxy, self.left_arm, self.left_base, position, orientation, LOWER_LAYER_SEED_RAD
+            self.model, proxy, self.left_arm, self.left_base, position, orientation, seed
         )
         if not self._left_path_clear(proxy, data.qpos[self.left_qpos], grasp):
             raise ValueError("lower_layer_grasp_path_blocked")
@@ -130,14 +148,18 @@ class LowerLayerHandoff(HandoffTrial):
 
         # View the supported cube from above and to the robot's right,
         # using the center last measured before the transfer.
-        yaw, elevation = np.deg2rad((-120.0, 60.0))
+        if self.motion:
+            angles, distance = (-105.0, 40.0), 0.24
+        else:
+            angles, distance = (-120.0, 60.0), 0.25
+        yaw, elevation = np.deg2rad(angles)
         from_cube = np.array([np.cos(yaw) * np.cos(elevation), np.sin(yaw) * np.cos(elevation), np.sin(elevation)])
         look = -from_cube
         across = np.cross(look, (0.0, 0.0, 1.0))
         across /= np.linalg.norm(across)
         camera_rotation = np.column_stack((across, np.cross(across, look), -look))
         wrist_rotation = camera_rotation @ camera_in_wrist.T
-        wrist_position = self.observed_center + 0.25 * from_cube - wrist_rotation @ camera_offset
+        wrist_position = self.observed_center + distance * from_cube - wrist_rotation @ camera_offset
 
         proxy = copy(data)
         pose = _solve_wrist(
@@ -145,7 +167,10 @@ class LowerLayerHandoff(HandoffTrial):
             data.qpos[pickup.arm_qpos],
         )
         obstacles = pickup.cube_contact_geoms | self.left_geoms | {pickup.table_geom}
-        pairs = self.torso_pairs + tuple((arm, obstacle) for arm in self.right_geoms for obstacle in obstacles)
+        # Apply the approach margin to the moving arm. The support arm's
+        # fixed torso clearance is checked at runtime by _contacts.
+        right_torso = tuple(pair for pair in self.torso_pairs if pair[0] in self.right_geoms)
+        pairs = right_torso + tuple((arm, obstacle) for arm in self.right_geoms for obstacle in obstacles)
         for angles in np.linspace(command[pickup.arm_qpos], pose, 22):
             proxy.qpos[pickup.arm_qpos] = angles
             mujoco.mj_kinematics(model, proxy)
@@ -154,7 +179,8 @@ class LowerLayerHandoff(HandoffTrial):
 
         goal = command.copy()
         goal[pickup.arm_qpos] = pose
-        for phase, duration in (("right_observation", 1.4), ("right_observation_hold", 0.3)):
+        travel, settle = (1.6, 0.4) if self.motion else (1.4, 0.3)
+        for phase, duration in (("right_observation", travel), ("right_observation_hold", settle)):
             evidence = advance(phase, duration, goal)
             if evidence["left_only_samples"] != evidence["samples"]:
                 raise ValueError("left_support_lost_during_observation")
@@ -209,8 +235,8 @@ TURN_PREGRASP_SEED_RAD = np.array([
 class TabletopTurn(LowerLayerHandoff):
     """Follow the visual handoff with one contact-driven U in the same simulation."""
 
-    def __init__(self, pickup):
-        super().__init__(pickup)
+    def __init__(self, pickup, *, motion=False):
+        super().__init__(pickup, motion=motion)
         self.right_tips = {geom for geom, index in self.tip_index.items() if index >= 2}
         self.turn_in_progress = False
 
@@ -393,9 +419,9 @@ def run_trial(
     if preferred_observation is None:
         preferred_observation = "higher_wide" if motion else "nominal"
     if turn_u:
-        handoff = TabletopTurn(pickup)
+        handoff = TabletopTurn(pickup, motion=motion)
     elif lower_layer:
-        handoff = LowerLayerHandoff(pickup)
+        handoff = LowerLayerHandoff(pickup, motion=motion)
     else:
         handoff = HandoffTrial(pickup, preferred_observation, approaches=TABLETOP_APPROACHES)
     handoff_report = pickup.run(plan, servo=True, dynamic_arm=True, data=data, on_hold=handoff.run)
