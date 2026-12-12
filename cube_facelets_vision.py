@@ -221,6 +221,7 @@ class RGBDFaceletDecoder:
         sticker_thickness_m: float = 0.00035,
         color_to_face: dict[str, str] | None = None,
         minimum_face_stickers: int = 5,
+        max_face_plane_error_m: float | None = None,
     ):
         if cube_size_m <= 0 or sticker_thickness_m < 0:
             raise ValueError("cube size must be positive and sticker thickness non-negative")
@@ -231,6 +232,11 @@ class RGBDFaceletDecoder:
         self.sticker_thickness_m = sticker_thickness_m
         self.color_to_face = dict(mapping)
         self.minimum_face_stickers = minimum_face_stickers
+        if max_face_plane_error_m is not None and (
+            not isfinite(max_face_plane_error_m) or max_face_plane_error_m <= 0
+        ):
+            raise ValueError("max_face_plane_error_m must be positive and finite")
+        self.max_face_plane_error_m = max_face_plane_error_m
 
     def decode(
         self,
@@ -428,6 +434,21 @@ class RGBDFaceletDecoder:
             if len(valid) < 3 or abs(float(np.median(valid)) - depth_expected) > max(0.025, depth_expected * 0.035):
                 continue
 
+            on_face = np.isfinite(depth_patch) & (depth_patch > 0)
+            if self.max_face_plane_error_m is not None:
+                rows, cols = np.mgrid[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
+                patch_depth = np.where(on_face, depth_patch, 0.0)
+                points_camera = np.stack((
+                    (cols - rgb.shape[1] / 2) * patch_depth / focal,
+                    (rgb.shape[0] / 2 - rows) * patch_depth / focal,
+                    -patch_depth,
+                ), axis=-1)
+                points_world = camera_position + points_camera @ camera_rotation.T
+                plane_error = np.abs((points_world - group.face_center_world) @ group.normal_world)
+                on_face &= plane_error <= self.max_face_plane_error_m
+                if np.count_nonzero(on_face) < 4:
+                    continue
+
             rgb_patch = rgb[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
             hue, saturation, value = cv2.split(cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV))
             masks = {
@@ -439,7 +460,7 @@ class RGBDFaceletDecoder:
                 "white": ((saturation < 55) & (value > 135)),
             }
             for color_name, mask in masks.items():
-                best_counts[color_name] = max(best_counts.get(color_name, 0), int(mask.sum()))
+                best_counts[color_name] = max(best_counts.get(color_name, 0), int((mask & on_face).sum()))
         if not best_counts:
             return None
         sorted_counts = sorted(best_counts.items(), key=lambda item: item[1], reverse=True)

@@ -18,7 +18,7 @@ from typing import Protocol
 from cube_facelets_vision import FaceletVisionResult
 from cube_kinematics import verify_turn_facelets
 from rua_planner import PlannerContext, SkillCommand, parse_skill_command
-from rubik_partial import PartialInferenceStatus, infer_missing_face
+from rubik_partial import PartialInferenceStatus, infer_from_five_complete_faces
 from rubik_solver_adapter import solve_facelets
 from rubik_state import FACES
 
@@ -229,17 +229,11 @@ class CubeTaskRuntime:
             for face_index in range(len(FACES))
             if all(sticker != "?" for sticker in self._facelets[face_index * 9 : face_index * 9 + 9])
         ]
-        empty_faces = [
-            face_index
-            for face_index in range(len(FACES))
-            if all(sticker == "?" for sticker in self._facelets[face_index * 9 : face_index * 9 + 9])
-        ]
-
         if len(complete_faces) == 6:
             self._facelet_status = "complete_state_observed"
             self._prepare_solution("".join(self._facelets))
-        elif len(complete_faces) == 5 and len(empty_faces) == 1:
-            inference = infer_missing_face("".join(self._facelets))
+        elif len(complete_faces) == 5:
+            inference = infer_from_five_complete_faces("".join(self._facelets))
             if inference.status is not PartialInferenceStatus.UNIQUE or inference.facelets is None:
                 self._facelet_status = f"five_face_{inference.status.value}"
                 self.phase = RuntimePhase.REORIENT

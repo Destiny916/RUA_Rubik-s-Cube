@@ -1,7 +1,7 @@
 import pytest
 from rubik_solver import Cube, init_solver
 
-from rubik_partial import PartialInferenceStatus, infer_missing_face
+from rubik_partial import PartialInferenceStatus, infer_from_five_complete_faces, infer_missing_face
 from rubik_state import FACES, prepare_scramble
 
 
@@ -82,3 +82,19 @@ def test_returns_uncertain_if_more_than_one_legal_candidate_is_reported(monkeypa
     assert result.reason == "multiple_legal_completions"
     assert result.candidates_checked == 2
 
+
+
+def test_five_complete_faces_require_agreement_with_visible_stickers_on_sixth_face():
+    scramble = prepare_scramble(seed=41)
+    observed = list(_hide_face(scramble.facelets, "R"))
+    observed[9] = scramble.facelets[9]
+
+    accepted = infer_from_five_complete_faces("".join(observed))
+    assert accepted.status is PartialInferenceStatus.UNIQUE
+    assert accepted.facelets == scramble.facelets
+
+    observed[9] = next(color for color in FACES if color != observed[9])
+    rejected = infer_from_five_complete_faces("".join(observed))
+    assert rejected.status is PartialInferenceStatus.INVALID
+    assert rejected.reason == "observed_sticker_conflict"
+    assert rejected.facelets is None

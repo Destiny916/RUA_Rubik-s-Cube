@@ -125,3 +125,25 @@ def _invalid(reason: str, missing_face: str | None = None) -> PartialStateInfere
         candidates_checked=0,
         reason=reason,
     )
+
+
+def infer_from_five_complete_faces(observed: str) -> PartialStateInference:
+    """Complete a sixth face, checking any stickers already seen on it."""
+    if not isinstance(observed, str) or len(observed) != 54:
+        return _invalid("invalid_length")
+    if any(sticker not in FACES and sticker != "?" for sticker in observed):
+        return _invalid("invalid_characters")
+    incomplete = [start for start in range(0, 54, 9) if "?" in observed[start : start + 9]]
+    if len(incomplete) != 1:
+        return _invalid("missing_face_count")
+    start = incomplete[0]
+    inference = infer_missing_face(observed[:start] + "?" * 9 + observed[start + 9 :])
+    if inference.facelets is not None and any(
+        actual != "?" and actual != resolved
+        for actual, resolved in zip(observed, inference.facelets, strict=True)
+    ):
+        return PartialStateInference(
+            status=PartialInferenceStatus.INVALID, missing_face=inference.missing_face,
+            facelets=None, candidates_checked=inference.candidates_checked, reason="observed_sticker_conflict",
+        )
+    return inference
