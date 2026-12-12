@@ -497,6 +497,28 @@ def test_fit_face_grid_keeps_five_valid_sticker_hits_usable():
     assert selected_groups == [fitted_face, true_l]
 
 
+def test_center_hint_registers_an_occluded_face_without_inventing_stickers():
+    decoder = RGBDFaceletDecoder()
+    pitch = decoder.cube_size_m / 3
+    face_height = decoder.cube_size_m / 2 + decoder.sticker_thickness_m
+    normal = np.array([0.0, 0.0, 1.0])
+    stickers = tuple(
+        _Sticker(
+            "white" if (row, col) == (0, 0) else "red",
+            np.array([row * pitch, col * pitch, face_height]),
+            normal,
+            20,
+        )
+        for row in (-1, 0, 1) for col in (0, 1)
+    )
+    result = decoder._fit_face_grid(stickers, np.array([0.001, 0.002, 0.0]))
+
+    assert result is not None
+    assert result.face_id == "U"
+    assert result.cube_center_world == pytest.approx((0, 0, 0), abs=1e-6)
+    assert decoder._fit_face_grid(stickers, np.array([0.1, 0.0, 0.0])) is None
+
+
 def test_table_plane_constraint_is_invariant_to_plane_equation_scale():
     decoder = RGBDFaceletDecoder()
     groups = [_plane_group("U", (0, 0, 1), (0.2, 0.3, 0.7))]

@@ -265,13 +265,21 @@ class RGBDFaceletDecoder:
         observations: list[RGBDObservation],
         *,
         table_plane_world: tuple[tuple[float, float, float], float] | None = None,
+        cube_center_hint_world: tuple[float, float, float] | None = None,
     ) -> FaceletVisionResult:
         """Merge synchronized RGB-D observations from at most two wrist cameras.
 
         Orientation selection is bounded to twelve fitted face candidates.
+        Use a center hint from a recent observation of the same held cube to
+        reject lattice centers more than half a cell from that observation.
         """
         if not observations:
             raise ValueError("at least one RGB-D camera observation is required")
+        center_hint = None
+        if cube_center_hint_world is not None:
+            center_hint = np.asarray(cube_center_hint_world, dtype=np.float64)
+            if center_hint.shape != (3,) or not np.isfinite(center_hint).all():
+                raise ValueError("cube_center_hint_world must contain three finite coordinates")
         stickers = []
         views = []
         for rgb, depth, fovy, camera_position, camera_rotation in observations:
@@ -293,18 +301,21 @@ class RGBDFaceletDecoder:
                     rotation,
                 )
             )
-        return self._decode_stickers(stickers, views, table_plane_world)
+        return self._decode_stickers(stickers, views, table_plane_world, center_hint)
 
     def _decode_stickers(
         self,
         stickers: list[_Sticker],
         views: list[tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]],
         table_plane_world: tuple[tuple[float, float, float], float] | None,
+        center_hint: np.ndarray | None = None,
     ) -> FaceletVisionResult:
         groups = self._group_planes(stickers)
         face_groups = []
         for group in groups:
-            face_group = self._fit_face_grid(group)
+            face_group = (
+                self._fit_face_grid(group) if center_hint is None else self._fit_face_grid(group, center_hint)
+            )
             if face_group is not None:
                 face_groups.append(face_group)
 
@@ -522,7 +533,9 @@ class RGBDFaceletDecoder:
                 groups.append(tuple(stickers[index] for index in group_indices))
         return groups
 
-    def _fit_face_grid(self, stickers: tuple[_Sticker, ...]) -> _PlaneGroup | None:
+    def _fit_face_grid(
+        self, stickers: tuple[_Sticker, ...], center_hint: np.ndarray | None = None,
+    ) -> _PlaneGroup | None:
         normals = np.asarray([sticker.normal_world for sticker in stickers])
         normal = np.mean(normals, axis=0)
         normal /= np.linalg.norm(normal)
@@ -532,7 +545,9 @@ class RGBDFaceletDecoder:
         plane_offset = float(np.mean(points @ normal))
         projected = points - np.outer(points @ normal - plane_offset, normal)
         pitch = self.cube_size_m / 3
-        grid_fit = self._fit_grid_lattice(projected, normal, pitch)
+        surface_offset = self.cube_size_m / 2 + self.sticker_thickness_m
+        surface_hint = None if center_hint is None else center_hint + normal * surface_offset
+        grid_fit = self._fit_grid_lattice(projected, normal, pitch, surface_hint)
         if grid_fit is None:
             return None
         grid_center, basis, assigned = grid_fit
@@ -540,7 +555,7 @@ class RGBDFaceletDecoder:
         if center_sticker_index is None:
             return None
         face_id = self.color_to_face[stickers[center_sticker_index].color_name]
-        cube_center = grid_center - normal * (self.cube_size_m / 2 + self.sticker_thickness_m)
+        cube_center = grid_center - normal * surface_offset
         grid_centers = np.asarray(
             [
                 grid_center
@@ -567,6 +582,7 @@ class RGBDFaceletDecoder:
         points_world: np.ndarray,
         normal_world: np.ndarray,
         pitch: float,
+        surface_hint: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, dict[int, int]] | None:
         """RANSAC a two-axis sticker-center lattice under perspective projection."""
         seed_basis = np.linalg.eigh(np.cov(points_world.T))[1][:, -2:]
@@ -598,6 +614,9 @@ class RGBDFaceletDecoder:
                 for anchor_index, anchor in enumerate(seed_coordinates):
                     for row_offset, column_offset in offsets:
                         center_2d = anchor - row_axis * row_offset * pitch - column_axis * column_offset * pitch
+                        center_world = origin + seed_basis @ center_2d
+                        if surface_hint is not None and np.linalg.norm(center_world - surface_hint) > pitch / 2:
+                            continue
                         coordinates = (seed_coordinates - center_2d) @ basis_2d
                         lattice = np.rint(coordinates / pitch).astype(int)
                         residuals = np.linalg.norm(coordinates - lattice * pitch, axis=1)
@@ -619,7 +638,6 @@ class RGBDFaceletDecoder:
                         score = (len(assignments), int(4 in assignments), -residual)
                         if score > best_score:
                             best_score = score
-                            center_world = origin + seed_basis @ center_2d
                             best = (center_world, basis_3d, assignments)
         if best is None or best_score[0] < 5 or best_score[1] != 1:
             return None

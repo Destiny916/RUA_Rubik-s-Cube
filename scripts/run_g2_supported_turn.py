@@ -12,11 +12,13 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from cube_facelets_vision import RGBDFaceletDecoder
 from cube_kinematics import KinematicCube
 from scripts.compare_g2_grasp_contact import OPEN_ANGLE_RAD, RIGHT_ARM, SERVO_CLOSE_RAD
 from scripts.run_g2_contact_turn import HINGE_NAME, _observe_post_turn, measure_facelets
 from scripts.run_g2_handoff import MIN_CONTACT_N, _arm_geoms, _solve_wrist
 from scripts.run_g2_layer_support import acquire_support
+from scripts.run_mujoco_scenario import _capture_wrist_views
 
 
 RIGHT_GRASP_SEED_RAD = np.array([
@@ -31,16 +33,14 @@ TARGET_ANGLE_RAD = -math.pi / 2
 COMMANDED_ARC_RAD = -1.587
 
 
-def _plan_turn(model, data, right_arm):
+def _plan_turn(model, data, right_arm, center, rotation):
     proxy = copy(data)
-    cube = model.body("rubiks_cube").id
     wrist = model.body("gripper_r_base_link").id
-    rotation = data.xmat[cube].reshape(3, 3)
     axis, closing = rotation[:, 2], -rotation[:, 1]
     tilt = math.radians(25)
     approach = -axis * math.cos(tilt) + np.cross(closing, -axis) * math.sin(tilt)
     orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-    pivot = data.xpos[cube] + 0.023 * axis
+    pivot = center + 0.023 * axis
     standoff = 0.145
     path = []
     seed = RIGHT_GRASP_SEED_RAD
@@ -71,7 +71,7 @@ def _aim_right_camera(model, data, arm, target):
     )
 
 
-def _run_turn(model, data, command, right_arm, pregrasp, path, *, close_angle):
+def _run_turn(model, data, command, right_arm, pregrasp, path, *, close_angle, observation_target):
     right_qpos = model.jnt_qposadr[right_arm]
     jaw = model.joint("idx71_gripper_r_inner_joint1").qposadr[0]
     wrist = model.body("gripper_l_base_link").id
@@ -171,7 +171,7 @@ def _run_turn(model, data, command, right_arm, pregrasp, path, *, close_angle):
             break
         command = goal
         if label == "return_settle":
-            observation_pose = _aim_right_camera(model, data, right_arm, data.xpos[cube])
+            observation_pose = _aim_right_camera(model, data, right_arm, observation_target)
             phases.extend((
                 ("aim_camera", observation_pose, OPEN_ANGLE_RAD, 1.0),
                 ("observe", observation_pose, OPEN_ANGLE_RAD, 0.3),
@@ -184,15 +184,27 @@ def run_trial(scene: Path) -> dict:
     if not support["success"]:
         return {"success": False, "support": support}
 
+    with mujoco.Renderer(model, width=640, height=480) as renderer:
+        views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+    observed = RGBDFaceletDecoder().decode_multiview(views)
+    if observed.cube_center_world is None or observed.cube_rotation_world is None:
+        return {"success": False, "support": support, "reason": observed.reason}
+
+    center = np.asarray(observed.cube_center_world)
+    rotation = np.asarray(observed.cube_rotation_world)
     before = measure_facelets(model, data)
     expected = KinematicCube.from_facelets(before).apply_move("U").facelets
     arm = [model.joint(name).id for name in RIGHT_ARM]
-    pregrasp, path = _plan_turn(model, data, arm)
+    pregrasp, path = _plan_turn(model, data, arm, center, rotation)
     open_hand = copy(data)
-    closed = _run_turn(model, data, command, arm, pregrasp, path, close_angle=SERVO_CLOSE_RAD)
-    control = _run_turn(model, open_hand, command, arm, pregrasp, path, close_angle=OPEN_ANGLE_RAD)
+    closed = _run_turn(
+        model, data, command, arm, pregrasp, path, close_angle=SERVO_CLOSE_RAD, observation_target=center,
+    )
+    control = _run_turn(
+        model, open_hand, command, arm, pregrasp, path, close_angle=OPEN_ANGLE_RAD, observation_target=center,
+    )
     final = closed[-1]
-    vision = _observe_post_turn(model, data, before, "U")
+    vision = _observe_post_turn(model, data, before, "U", cube_center_hint_world=observed.cube_center_world)
     try:
         measured = measure_facelets(model, data)
     except ValueError:
@@ -215,6 +227,11 @@ def run_trial(scene: Path) -> dict:
         ),
         "move": "U", "initial_facelets": before, "expected_facelets": expected,
         "measured_facelets": measured, "measured_angle_rad": final["angle_rad"],
+        "pre_turn_vision": {
+            "center_world_m": observed.cube_center_world,
+            "rotation_world": observed.cube_rotation_world,
+            "partial_facelets": observed.partial_facelets,
+        },
         "post_turn_vision": vision, "support": support,
         "open_gripper_control_passed": open_control_passed, "closed_gripper": closed, "open_gripper": control,
     }
