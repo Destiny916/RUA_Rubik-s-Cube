@@ -43,7 +43,7 @@ IK_SEEDS = {
 }
 
 
-def build_fixture(scene_path: Path) -> mujoco.MjModel:
+def _fixture_tree(scene_path: Path) -> ET.ElementTree:
     """Build a passive hinge from the stickered G2 tabletop scene."""
     scene = ET.parse(scene_path)
     cube = scene.find(".//body[@name='rubiks_cube']")
@@ -74,6 +74,11 @@ def build_fixture(scene_path: Path) -> mujoco.MjModel:
             cube.remove(sticker)
             layer.append(sticker)
 
+    return scene
+
+
+def build_fixture(scene_path: Path) -> mujoco.MjModel:
+    scene = _fixture_tree(scene_path)
     model = mujoco.MjModel.from_xml_string(ET.tostring(scene.getroot(), encoding="unicode"))
     configure_gripper_dynamics(model)
     return model
