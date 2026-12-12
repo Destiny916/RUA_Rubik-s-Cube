@@ -162,10 +162,10 @@ class HandoffTrial:
         continuation = {}
         initial_height = float(data.qpos[pickup.cube_qpos + 2])
 
-        def advance(label, duration, goal):
+        def advance(label, duration, goal, *, require_left=False):
             nonlocal command
             samples = round(duration / model.opt.timestep)
-            both_hands = left_only = table_samples = unsupported_samples = 0
+            both_hands = left_only = left_samples = right_samples = table_samples = unsupported_samples = 0
             peak_force = 0.0
             collisions = set()
             min_height = float("inf")
@@ -184,10 +184,13 @@ class HandoffTrial:
                 force, table = self._contacts(data, collisions)
                 left = np.all(force[:2] > MIN_CONTACT_N)
                 right = np.all(force[2:] > MIN_CONTACT_N)
+                left_samples += bool(left)
+                right_samples += bool(right)
                 both_hands += bool(left and right)
                 left_only += bool(left and np.all(force[2:] <= MIN_CONTACT_N))
                 table_samples += table
-                unsupported_samples += bool(not (left or right))
+                supported = left if require_left else left or right
+                unsupported_samples += bool(not supported)
                 peak_force = max(peak_force, float(force.max()))
                 min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
                 relative = data.xmat[self.left_base].reshape(3, 3).T @ (
@@ -196,7 +199,7 @@ class HandoffTrial:
                 if step == 1:
                     first_relative = relative
                 max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
-                if collisions or table or not (left or right):
+                if collisions or table or not supported:
                     break
                 mujoco.mj_step(model, data)
                 if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
@@ -205,6 +208,8 @@ class HandoffTrial:
             phases[label] = {
                 "samples": step,
                 "four_tip_samples": both_hands,
+                "left_bilateral_samples": left_samples,
+                "right_bilateral_samples": right_samples,
                 "left_only_samples": left_only,
                 "table_samples": table_samples,
                 "no_bilateral_hand_samples": unsupported_samples,

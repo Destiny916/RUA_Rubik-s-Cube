@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from copy import copy
 import json
 from pathlib import Path
@@ -13,10 +14,13 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from cube_facelets_vision import RGBDFaceletDecoder
+from cube_kinematics import KinematicCube
 from rubik_state import validate_facelets
-from scripts.compare_g2_grasp_contact import GraspTrial, _target_pose, configure_gripper_dynamics
-from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, measure_facelets
-from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, _solve_wrist
+from scripts.compare_g2_grasp_contact import (
+    GraspTrial, OPEN_ANGLE_RAD, SERVO_CLOSE_RAD, _target_pose, configure_gripper_dynamics,
+)
+from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, _observe_post_turn, measure_facelets
+from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, MIN_CONTACT_N, _solve_wrist
 from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
 
 
@@ -186,6 +190,162 @@ class LowerLayerHandoff(HandoffTrial):
             "unlocked_wrist_observation": self._read_unlocked_cube(data, command, advance),
         }
 
+# Workcell pose and IK seeds verified on Windows and WSL for the seed-41 trial.
+TURN_CENTER_M = (0.7, -0.08, 0.842)
+TURN_LEFT_HOLD_RAD = np.array([
+    0.6977154831236788, -1.8768878651510377, -0.5588170938694198, -0.9084962846143751,
+    1.0724386295442887, 1.0081867614422149, 0.4874569040457943,
+])
+TURN_RIGHT_SEED_RAD = np.array([
+    0.4924020964554695, -1.3899890278610378, -0.2537278425895926, -0.8122560905246461,
+    0.2414469015221123, -0.9664792159148534, 1.257519685904403,
+])
+TURN_PREGRASP_SEED_RAD = np.array([
+    0.571854350381637, -1.3854869486483516, -0.27455189557166726, -0.7768644089932019,
+    0.3958815950930754, -1.0087484329261365, 1.3736332546164476,
+])
+
+
+class TabletopTurn(LowerLayerHandoff):
+    """Follow the visual handoff with one contact-driven U in the same simulation."""
+
+    def __init__(self, pickup):
+        super().__init__(pickup)
+        self.right_tips = {geom for geom, index in self.tip_index.items() if index >= 2}
+        self.turn_in_progress = False
+
+    def _contacts(self, data, collisions):
+        force, table = super()._contacts(data, collisions)
+        if self.turn_in_progress:
+            for index in range(data.ncon):
+                pair = set(map(int, data.contact[index].geom))
+                if pair & self.right_geoms and (
+                    self.pickup.cube_geom in pair
+                    or (self.layer in pair and not pair & self.right_tips)
+                ):
+                    collisions.add("/".join(sorted(self.model.geom(geom).name for geom in pair)))
+        return force, table
+
+    def _read_unlocked_cube(self, data, start, advance):
+        command = start.copy()
+
+        def move(label, duration, goal, *, require_left=False):
+            report = advance(label, duration, goal, require_left=require_left)
+            command[:] = goal
+            return report
+
+        observation = super()._read_unlocked_cube(data, start, move)
+        model = self.model
+        pickup = self.pickup
+        before = measure_facelets(model, data)
+        target = command.copy()
+        target[self.left_qpos] = TURN_LEFT_HOLD_RAD
+        self._check_carry_path(data, command, target, observation)
+        move("align_for_turn", 2.0, target, require_left=True)
+        move("aligned_hold", 0.6, target, require_left=True)
+        mujoco.mj_forward(model, data)
+        with mujoco.Renderer(model, width=640, height=480) as renderer:
+            frames, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+        visual_pose = RGBDFaceletDecoder().decode_multiview(frames, cube_center_hint_world=TURN_CENTER_M)
+        if visual_pose.cube_center_world is None or visual_pose.cube_rotation_world is None:
+            raise ValueError(visual_pose.reason or "pre_turn_pose_unavailable")
+        center = np.asarray(visual_pose.cube_center_world)
+        rotation = np.asarray(visual_pose.cube_rotation_world)
+        pregrasp, path = self._plan_turn(data, center, rotation)
+        view = command[pickup.arm_qpos].copy()
+        steps = [
+            ("turn_pregrasp", 1.4, pregrasp, OPEN_ANGLE_RAD),
+            ("turn_approach", 0.85, path[0], OPEN_ANGLE_RAD),
+            ("turn_close", 0.9, path[0], SERVO_CLOSE_RAD),
+            *((f"turn_spin_{index}", 0.28, angles, SERVO_CLOSE_RAD) for index, angles in enumerate(path[1:], 1)),
+            ("turn_settle", 0.3, path[-1], SERVO_CLOSE_RAD),
+            ("turn_release", 0.6, path[-1], OPEN_ANGLE_RAD),
+            *((f"turn_retreat_{index}", 0.28, angles, OPEN_ANGLE_RAD)
+              for index, angles in enumerate(path[-2::-1], 1)),
+            ("turn_clear", 0.85, pregrasp, OPEN_ANGLE_RAD),
+            ("turn_return_view", 1.4, view, OPEN_ANGLE_RAD),
+            ("turn_observe", 0.4, view, OPEN_ANGLE_RAD),
+        ]
+        hinge = model.joint(HINGE_NAME)
+        angle_before = float(data.qpos[hinge.qposadr[0]])
+        self.turn_in_progress = True
+        try:
+            for label, duration, angles, jaw in steps:
+                target = command.copy()
+                target[pickup.arm_qpos], target[pickup.master_qpos] = angles, jaw
+                evidence = move(label, duration, target, require_left=True)
+                if label.startswith("turn_spin_") and evidence["right_bilateral_samples"] == 0:
+                    raise ValueError("right_bilateral_turn_contact_missing")
+        finally:
+            self.turn_in_progress = False
+        mujoco.mj_forward(model, data)
+        measured = float(data.qpos[hinge.qposadr[0]]) - angle_before
+        finger_loads, _ = self._contacts(data, set())
+        vision = _observe_post_turn(model, data, before, "U", cube_center_hint_world=visual_pose.cube_center_world)
+        expected = KinematicCube.from_facelets(before).apply_move("U").facelets
+        turn_result = {
+            "move": "U", "angle_rad": measured, "pre_turn_center_world_m": visual_pose.cube_center_world,
+            "expected_facelets": expected, "post_turn_vision": vision,
+            "success": (
+                abs(measured + math.pi / 2) < 0.035 and abs(float(data.qvel[hinge.dofadr[0]])) < 0.04
+                and not np.any(finger_loads[2:] > MIN_CONTACT_N) and measure_facelets(model, data) == expected
+                and vision["verified"]
+            ),
+        }
+        return {**observation, "turn": turn_result}
+
+    def _check_carry_path(self, data, command, target, observation):
+        model, pickup = self.model, self.pickup
+        proxy = copy(data)
+        left_rotation = data.xmat[self.left_base].reshape(3, 3)
+        cube_center = np.asarray(observation["center_world_m"])
+        cube_rotation = np.asarray(observation["rotation_world"])
+        cube_offset = left_rotation.T @ (cube_center - data.xpos[self.left_base])
+        relative_rotation = left_rotation.T @ cube_rotation
+        obstacle_pairs = [
+            (geom, obstacle) for geom in self.left_geoms | pickup.cube_contact_geoms
+            for obstacle in self.right_geoms | {pickup.table_geom}
+        ]
+        obstacle_pairs.extend((geom, self.layer) for geom in self.left_geoms)
+        cube_address = pickup.cube_qpos
+        for angles in np.linspace(command[self.left_qpos], target[self.left_qpos], 35):
+            proxy.qpos[self.left_qpos] = angles
+            mujoco.mj_kinematics(model, proxy)
+            rotation = proxy.xmat[self.left_base].reshape(3, 3)
+            proxy.qpos[cube_address : cube_address + 7] = [
+                *(proxy.xpos[self.left_base] + rotation @ cube_offset),
+                *np.roll(Rotation.from_matrix(rotation @ relative_rotation).as_quat(), 1),
+            ]
+            mujoco.mj_kinematics(model, proxy)
+            if any(mujoco.mj_geomDistance(model, proxy, a, b, 0.03, None) < 0.001 for a, b in obstacle_pairs):
+                raise ValueError("carry_path_blocked")
+            if any(mujoco.mj_geomDistance(model, proxy, a, b, 0.03, None) < -0.0001 for a, b in self.torso_pairs):
+                raise ValueError("carry_path_intersects_torso")
+
+    def _plan_turn(self, data, center, rotation):
+        model, pickup = self.model, self.pickup
+        proxy = copy(data)
+        axis, closing = rotation[:, 2], -rotation[:, 1]
+        tilt = math.radians(15.0)
+        approach = -axis * math.cos(tilt) + np.cross(closing, -axis) * math.sin(tilt)
+        orientation = np.column_stack((np.cross(closing, approach), closing, approach))
+        pivot = center + 0.023 * axis
+        depth = 0.152
+        path = []
+        seed = TURN_RIGHT_SEED_RAD
+        for angle in np.linspace(0, -1.587, 11):
+            turn = Rotation.from_rotvec(axis * angle).as_matrix()
+            seed = _solve_wrist(
+                model, proxy, pickup.arm_ids, pickup.base, pivot - depth * (turn @ approach), turn @ orientation, seed
+            )
+            path.append(seed)
+        pregrasp = _solve_wrist(
+            model, proxy, pickup.arm_ids, pickup.base, pivot - (depth + 0.045) * approach, orientation,
+            TURN_PREGRASP_SEED_RAD,
+        )
+        return pregrasp, path
+
+
 def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
     scene = _fixture_tree(scene_path, keep_free_joint=True)
     # The detent keeps the layer aligned during transport. A turn controller
@@ -202,6 +362,7 @@ def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
 
 def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
+    turn_u: bool = False,
 ) -> dict:
     manifest = json.loads(scene.with_suffix(".json").read_text(encoding="utf-8"))
     if not validate_facelets(manifest["facelets_urfdlb"]):
@@ -231,18 +392,26 @@ def run_trial(
 
     if preferred_observation is None:
         preferred_observation = "higher_wide" if motion else "nominal"
-    handoff = (
-        LowerLayerHandoff(pickup) if lower_layer
-        else HandoffTrial(pickup, preferred_observation, approaches=TABLETOP_APPROACHES)
-    )
+    if turn_u:
+        handoff = TabletopTurn(pickup)
+    elif lower_layer:
+        handoff = LowerLayerHandoff(pickup)
+    else:
+        handoff = HandoffTrial(pickup, preferred_observation, approaches=TABLETOP_APPROACHES)
     handoff_report = pickup.run(plan, servo=True, dynamic_arm=True, data=data, on_hold=handoff.run)
     try:
         final_facelets = measure_facelets(model, data)
     except ValueError:
         final_facelets = None
-    facelets_unchanged = final_facelets == manifest["facelets_urfdlb"]
+    expected = manifest["facelets_urfdlb"]
+    turn_succeeded = True
+    if turn_u:
+        expected = KinematicCube.from_facelets(expected).apply_move("U").facelets
+        turn = handoff_report.get("unlocked_wrist_observation", {}).get("turn", {})
+        turn_succeeded = turn.get("success", False)
+        report["requested_move"] = "U"
     report.update(
-        success=handoff_report["handoff_succeeded"] and facelets_unchanged,
+        success=handoff_report["handoff_succeeded"] and turn_succeeded and final_facelets == expected,
         handoff=handoff_report, grasp_observation_ref=reference,
         final_time_s=float(data.time), final_geometry_facelets=final_facelets,
     )
@@ -257,11 +426,15 @@ def main() -> None:
         "--lower-layer", action="store_true",
         help="Transfer support to the lower two layers and check that the passive hinge can be unlocked.",
     )
+    parser.add_argument("--turn-u", action="store_true", help="Continue the lower-layer handoff with one U turn.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.lower_layer and args.preferred_observation:
-        parser.error("--lower-layer uses its own observation poses")
-    report = run_trial(args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer)
+    if (args.lower_layer or args.turn_u) and args.preferred_observation:
+        parser.error("the lower-layer and turn trials use their own observation poses")
+    report = run_trial(
+        args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer,
+        turn_u=args.turn_u,
+    )
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(report["mode"], report["success"], report.get("reason") or report.get("handoff", {}).get("reason", ""))
     if not report["success"]:
