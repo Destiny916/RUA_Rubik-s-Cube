@@ -16,7 +16,7 @@ from time import perf_counter
 from typing import Protocol
 
 from cube_facelets_vision import FaceletVisionResult
-from rubik_solver import Cube
+from cube_kinematics import verify_turn_facelets
 from rua_planner import PlannerContext, SkillCommand, parse_skill_command
 from rubik_partial import PartialInferenceStatus, infer_missing_face
 from rubik_solver_adapter import solve_facelets
@@ -559,40 +559,11 @@ class CubeTaskRuntime:
             return
 
         observed = observation.partial_facelets
-        if len(observed) != 54 or any(sticker not in FACES and sticker != "?" for sticker in observed):
-            self._enter_recovery("post-turn visual observation is malformed")
+        try:
+            predicted = verify_turn_facelets(self._inferred_facelets, expected_move, observed)
+        except ValueError as exc:
+            self._enter_recovery(str(exc))
             return
-        if all(sticker == "?" for sticker in observed):
-            self._enter_recovery("post-turn visual observation contains no known facelets")
-            return
-
-        previous_state = self._inferred_facelets
-        predicted = Cube.from_string(previous_state).move(expected_move).as_string()
-        changed_facelets = [
-            index for index, (before, after) in enumerate(zip(previous_state, predicted, strict=True))
-            if before != after
-        ]
-        if not any(observed[index] != "?" for index in changed_facelets):
-            self._enter_recovery("post-turn observation does not show evidence of the requested face turn")
-            return
-        for index, sticker in enumerate(observed):
-            if sticker != "?" and sticker != predicted[index]:
-                self._enter_recovery(f"post-turn facelet mismatch at index {index}")
-                return
-
-        alternative_moves = (
-            face + suffix
-            for face in FACES
-            for suffix in ("", "'", "2")
-            if face + suffix != expected_move
-        )
-        for alternative_move in alternative_moves:
-            alternative_state = Cube.from_string(previous_state).move(alternative_move).as_string()
-            if all(sticker == "?" or sticker == alternative_state[index] for index, sticker in enumerate(observed)):
-                self._enter_recovery(
-                    f"post-turn observation cannot distinguish {expected_move} from {alternative_move}"
-                )
-                return
 
         self._inferred_facelets = predicted
         self._facelets = list(observed)

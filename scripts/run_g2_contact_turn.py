@@ -12,7 +12,8 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from cube_kinematics import KinematicCube
+from cube_facelets_vision import RGBDFaceletDecoder
+from cube_kinematics import KinematicCube, verify_turn_facelets
 from cube_pose import FACE_NORMALS
 from scripts.compare_g2_grasp_contact import (
     OPEN_ANGLE_RAD,
@@ -24,6 +25,7 @@ from scripts.compare_g2_grasp_contact import (
 from scripts.convert_g2_to_mjcf import _set_initial_joint_positions
 from scripts.layered_cube_mjcf import _face_grid_cell
 from scripts.run_g2_handoff import _arm_geoms, _solve_wrist
+from scripts.run_mujoco_scenario import _capture_wrist_views
 
 
 FIXTURE_CENTER_M = np.array([0.70, -0.10, 0.762])
@@ -178,6 +180,10 @@ def _execute(model, data, arm, pregrasp, path, *, close_angle):
         ("settle", path[-1], close_angle, 0.3),
         ("release", path[-1], OPEN_ANGLE_RAD, 0.6),
         ("released_hold", path[-1], OPEN_ANGLE_RAD, 0.3),
+        *[(f"retreat_{i}", pose, OPEN_ANGLE_RAD, 0.18) for i, pose in enumerate(reversed(path[:-1]), 1)],
+        ("retreat_clear", pregrasp, OPEN_ANGLE_RAD, 0.65),
+        ("observe", data.qpos[arm_qpos].copy(), OPEN_ANGLE_RAD, 1.0),
+        ("observe_settle", data.qpos[arm_qpos].copy(), OPEN_ANGLE_RAD, 0.3),
     ]
     start = data.qpos.copy()
     wrench = np.zeros(6)
@@ -225,6 +231,28 @@ def _execute(model, data, arm, pregrasp, path, *, close_angle):
     return report
 
 
+def _observe_post_turn(model, data, before, move) -> dict:
+    with mujoco.Renderer(model, width=640, height=480) as renderer:
+        views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+    observation = RGBDFaceletDecoder().decode_multiview(views)
+    observed = observation.partial_facelets
+    error = observation.reason
+    if observed is not None:
+        try:
+            verify_turn_facelets(before, move, observed)
+        except ValueError as exc:
+            error = str(exc)
+    else:
+        error = error or "post-turn visual observation is ambiguous"
+    return {
+        "status": observation.status,
+        "verified": error is None,
+        "reason": error,
+        "partial_facelets": observed,
+        "known_facelets": sum(value != "?" for value in observed) if observed is not None else 0,
+    }
+
+
 def run_trial(scene: Path, move: str) -> dict:
     model = build_fixture(scene)
     arm = [model.joint(name).id for name in RIGHT_ARM]
@@ -241,6 +269,7 @@ def run_trial(scene: Path, move: str) -> dict:
     before = measure_facelets(model, data)
     expected = KinematicCube.from_facelets(before).apply_move(move).facelets
     closed = _execute(model, data, arm, pregrasp, path, close_angle=SERVO_CLOSE_RAD)
+    vision = _observe_post_turn(model, data, before, move)
     try:
         measured = measure_facelets(model, data)
     except ValueError:
@@ -256,6 +285,7 @@ def run_trial(scene: Path, move: str) -> dict:
     return {
         "move": move, "target_angle_rad": target, "measured_angle_rad": final["angle_rad"],
         "initial_facelets": before, "expected_facelets": expected, "measured_facelets": measured,
+        "post_turn_vision": vision,
         "open_gripper_control_passed": no_contact_control,
         "success": (
             abs(final["angle_rad"] - target) < 0.035
@@ -266,6 +296,7 @@ def run_trial(scene: Path, move: str) -> dict:
             and all(not row["unintended_contacts"] for row in closed)
             and measured == expected
             and no_contact_control
+            and vision["verified"]
         ),
         "closed_gripper": closed, "open_gripper": control,
     }

@@ -11,7 +11,7 @@ from collections.abc import Iterable
 
 from rubik_solver import Cube, init_solver
 
-from rubik_state import SOLVED_FACELETS, validate_facelets
+from rubik_state import FACES, SOLVED_FACELETS, validate_facelets
 
 
 _MOVE_PATTERN = re.compile(r"^[URFDLB](?:2|')?$")
@@ -76,3 +76,35 @@ class KinematicCube:
 def _validate_move(move: str) -> None:
     if not isinstance(move, str) or _MOVE_PATTERN.fullmatch(move) is None:
         raise ValueError(f"move must use standard URFDLB notation: {move!r}")
+
+
+def verify_turn_facelets(previous_state: str, move: str, observed: str) -> str:
+    """Verify that partial facelets uniquely identify the requested single turn."""
+    _validate_move(move)
+    if not isinstance(observed, str) or len(observed) != 54 or any(
+        sticker not in FACES and sticker != "?" for sticker in observed
+    ):
+        raise ValueError("post-turn visual observation is malformed")
+    if all(sticker == "?" for sticker in observed):
+        raise ValueError("post-turn visual observation contains no known facelets")
+
+    init_solver()
+    predicted = Cube.from_string(previous_state).move(move).as_string()
+    if not any(
+        seen != "?" and before != after
+        for before, after, seen in zip(previous_state, predicted, observed, strict=True)
+    ):
+        raise ValueError("post-turn observation does not show evidence of the requested face turn")
+    for index, (sticker, expected) in enumerate(zip(observed, predicted, strict=True)):
+        if sticker != "?" and sticker != expected:
+            raise ValueError(f"post-turn facelet mismatch at index {index}")
+
+    for face in FACES:
+        for suffix in ("", "'", "2"):
+            alternative_move = face + suffix
+            if alternative_move == move:
+                continue
+            alternative = Cube.from_string(previous_state).move(alternative_move).as_string()
+            if all(seen == "?" or seen == value for seen, value in zip(observed, alternative, strict=True)):
+                raise ValueError(f"post-turn observation cannot distinguish {move} from {alternative_move}")
+    return predicted
