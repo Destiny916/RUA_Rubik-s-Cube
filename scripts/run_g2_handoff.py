@@ -144,7 +144,7 @@ class HandoffTrial:
             raise ValueError("left_grasp_path_blocked")
         return grasp
 
-    def run(self, data: mujoco.MjData, command: np.ndarray) -> dict:
+    def run(self, data: mujoco.MjData, command: np.ndarray, *, on_left_hold=None) -> dict:
         model, pickup = self.model, self.pickup
         right_qpos = pickup.arm_qpos
         # Vendor collision geoms accept object contacts, but have no arm-arm
@@ -159,6 +159,7 @@ class HandoffTrial:
         phases = {}
         observations = {}
         rejected_approaches = []
+        continuation = {}
         initial_height = float(data.qpos[pickup.cube_qpos + 2])
 
         def advance(label, duration, goal):
@@ -217,6 +218,7 @@ class HandoffTrial:
                 raise ValueError(f"{label}_collision_or_table_contact")
             if unsupported_samples:
                 raise ValueError(f"{label}_lost_bilateral_support")
+            return phases[label]
 
         def observe(renderer, label):
             mujoco.mj_forward(model, data)
@@ -292,6 +294,8 @@ class HandoffTrial:
                     evidence = phases[phase]
                     if evidence["left_only_samples"] != evidence["samples"]:
                         raise ValueError("left_hand_hold_not_confirmed")
+                if on_left_hold is not None:
+                    continuation = on_left_hold(data, command, advance)
         except ValueError as error:
             return {
                 "handoff_succeeded": False, "reason": str(error), "phases": phases,
@@ -300,6 +304,7 @@ class HandoffTrial:
 
         return {
             "handoff_succeeded": True,
+            **continuation,
             "pre_handoff_cube_height_world_m": initial_height,
             "left_observation_joint_target_rad": pregrasp.tolist(),
             "left_approach_heading_rad": heading,
