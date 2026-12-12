@@ -26,7 +26,7 @@ LEFT_GRASP_SEED_RAD = np.array([
 ])
 
 
-def build_support_scene(scene_path: Path) -> mujoco.MjModel:
+def build_support_scene(scene_path: Path, *, for_turn: bool = False) -> mujoco.MjModel:
     scene = _fixture_tree(scene_path)
     cube = scene.find(".//body[@name='rubiks_cube']")
     cube.set("pos", " ".join(map(str, CUBE_CENTER_M)))
@@ -46,12 +46,20 @@ def build_support_scene(scene_path: Path) -> mujoco.MjModel:
     model = mujoco.MjModel.from_xml_string(ET.tostring(scene.getroot(), encoding="unicode"))
     model.geom_contype[list(_arm_geoms(model, "l"))] |= 2
     model.geom_conaffinity[list(_arm_geoms(model, "r"))] |= 2
+    if for_turn:
+        # A soft-finger contact can transmit a moment around the contact normal.
+        # This coefficient is a simulation parameter, not a hardware calibration.
+        for finger in ("inner", "outer"):
+            tip = model.geom(f"gripper_l_{finger}_link4_collision").id
+            model.geom_condim[tip] = 4
+            model.geom_friction[tip, 1] = 0.015
+        model.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     configure_gripper_dynamics(model)
     return model
 
 
-def run_trial(scene_path: Path) -> dict:
-    model = build_support_scene(scene_path)
+def acquire_support(scene_path: Path, *, for_turn: bool = False):
+    model = build_support_scene(scene_path, for_turn=for_turn)
     data = _servo_home(model)
     proxy = copy(data)
     arm = [model.joint(f"idx{21 + index}_arm_l_joint{index + 1}").id for index in range(7)]
@@ -74,7 +82,8 @@ def run_trial(scene_path: Path) -> dict:
     approach = np.array([1.0, 0.0, 0.0])
     closing = np.array([0.0, 1.0, 0.0])
     orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-    target = CUBE_CENTER_M - [0.145, 0.0, 0.018]
+    pinch_offset = [0.142, 0.0, 0.026] if for_turn else [0.145, 0.0, 0.018]
+    target = CUBE_CENTER_M - pinch_offset
     grasp = _solve_wrist(model, proxy, arm, wrist, target, orientation, LEFT_GRASP_SEED_RAD)
     pregrasp = _solve_wrist(model, proxy, arm, wrist, target - 0.05 * approach, orientation, grasp)
     lift = _solve_wrist(model, proxy, arm, wrist, target + [0.0, 0.0, 0.020], orientation, grasp)
@@ -104,6 +113,8 @@ def run_trial(scene_path: Path) -> dict:
         ("lift", lift, SERVO_CLOSE_RAD, 0.6),
         ("hold", lift, SERVO_CLOSE_RAD, 0.3),
     ]
+    if for_turn:
+        phases.append(("stabilize", lift, SERVO_CLOSE_RAD, 5.0))
     initial_facelets = measure_facelets(model, data)
     command = data.qpos.copy()
     phase_reports = []
@@ -115,6 +126,7 @@ def run_trial(scene_path: Path) -> dict:
         bilateral = support_samples = 0
         peak_force = max_slip = 0.0
         forbidden = set()
+        is_hold = label in {"hold", "stabilize"}
         for step in range(1, samples + 1):
             progress = step / samples
             blend = progress * progress * (3.0 - 2.0 * progress)
@@ -127,7 +139,7 @@ def run_trial(scene_path: Path) -> dict:
                 pair = set(map(int, data.contact[index].geom))
                 if pair & supports and pair & {core, layer}:
                     supported = True
-                if core in pair and pair & tips and label in {"close", "lift", "hold"}:
+                if core in pair and pair & tips and label in {"close", "lift", "hold", "stabilize"}:
                     mujoco.mj_contactForce(model, data, index, force)
                     tip_forces[next(iter(pair & tips))] += force[0]
                 elif (pair & left and pair & right) or (
@@ -151,13 +163,15 @@ def run_trial(scene_path: Path) -> dict:
                 first_relative = relative
             max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
             if forbidden or (label == "lift" and not in_grasp) or (
-                label == "hold" and (supported or not in_grasp)
+                is_hold and (supported or not in_grasp)
             ):
                 break
             mujoco.mj_step(model, data)
             if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
                 raise RuntimeError(f"invalid simulation acceleration during {label}")
 
+        if for_turn:
+            mujoco.mj_forward(model, data)
         phase_reports.append({
             "phase": label, "samples": step, "bilateral_left_tip_samples": bilateral,
             "table_or_pedestal_samples": support_samples, "peak_tip_force_n": peak_force,
@@ -165,11 +179,12 @@ def run_trial(scene_path: Path) -> dict:
             "forbidden_contacts": sorted(forbidden),
         })
         if forbidden or (label == "lift" and bilateral != samples) or (
-            label == "hold" and (support_samples or bilateral != samples)
+            is_hold and (support_samples or bilateral != samples)
         ):
             break
         command = goal
-    mujoco.mj_forward(model, data)
+    if not for_turn:
+        mujoco.mj_forward(model, data)
     try:
         final_facelets = measure_facelets(model, data)
     except ValueError:
@@ -177,11 +192,12 @@ def run_trial(scene_path: Path) -> dict:
     height_change = float(data.xpos[cube, 2] - CUBE_CENTER_M[2])
     angle = float(data.qpos[hinge.qposadr[0]])
     hold = phase_reports[-1]
-    return {
+    hold_duration = phases[-1][-1]
+    result = {
         "success": (
-            hold["phase"] == "hold" and not hold["forbidden_contacts"]
+            hold["phase"] == phases[-1][0] and not hold["forbidden_contacts"]
             and not hold["table_or_pedestal_samples"]
-            and hold["bilateral_left_tip_samples"] == round(0.3 / model.opt.timestep)
+            and hold["bilateral_left_tip_samples"] == round(hold_duration / model.opt.timestep)
             and hold["max_cube_displacement_in_left_wrist_m"] < 0.002
             and height_change > 0.01 and abs(angle) < 0.01 and final_facelets == initial_facelets
         ),
@@ -190,6 +206,12 @@ def run_trial(scene_path: Path) -> dict:
         "initial_facelets": initial_facelets, "final_facelets": final_facelets,
         "phases": phase_reports,
     }
+    return model, data, command, result
+
+
+def run_trial(scene_path: Path) -> dict:
+    _, _, _, report = acquire_support(scene_path)
+    return report
 
 
 def main() -> None:
