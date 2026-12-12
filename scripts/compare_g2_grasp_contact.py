@@ -1,4 +1,4 @@
-"""Compare prescribed positions and torque-limited fingers on a vision-guided G2 grasp."""
+"""Compare prescribed trajectories and dynamic servos on a vision-guided G2 grasp."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ SERVO_TORQUE_LIMIT_NM = 1.0
 RIGHT_ARM = tuple(f"idx{61 + n}_arm_r_joint{n + 1}" for n in range(7))
 # Nominal branch found from the G2 home pose for the documented seed-41 scene.
 GRASP_IK_SEED_RAD = np.array([0.0165, -1.5742, 0.3591, -0.792, -0.4901, 0.7311, 0.9957])
+DYNAMIC_GRASP_IK_SEED_RAD = np.array([0.19012, -1.67176, 0.18335, -0.49946, -0.21868, 0.58902, 1.13220])
 
 
 def _target_pose(report: dict) -> tuple[np.ndarray, np.ndarray, str]:
@@ -42,8 +43,8 @@ def _target_pose(report: dict) -> tuple[np.ndarray, np.ndarray, str]:
 class GraspTrial:
     """Right-arm contact experiment for the pinned G2 scene.
 
-    The arm and non-active joints follow joint positions. The free cube is
-    integrated with gravity, table and vendor convex finger contacts.
+    The free cube is integrated with gravity, the table, and the vendor convex
+    finger contacts for both prescribed and servo-driven joint trajectories.
     """
 
     def __init__(self, model: mujoco.MjModel):
@@ -97,7 +98,9 @@ class GraspTrial:
                 source_offset, coefficients
             )
 
-    def plan(self, center: np.ndarray, rotation: np.ndarray) -> dict[str, np.ndarray]:
+    def plan(
+        self, center: np.ndarray, rotation: np.ndarray, *, dynamic_arm: bool = False
+    ) -> dict[str, np.ndarray]:
         # The proxy cube lives in separate data. Its pose comes only from RGB-D.
         model, proxy = self.model, mujoco.MjData(self.model)
         proxy.qpos[:] = self.home.qpos
@@ -108,10 +111,10 @@ class GraspTrial:
             raise ValueError("the grasp trial requires an upright cube")
         closing = -rotation[:, 0]
         down = np.array([0., 0., -1.])
-        tilt = 0.45
+        tilt, clearance = (0.25, 0.164) if dynamic_arm else (0.45, 0.142)
         approach = math.cos(tilt) * down + math.sin(tilt) * np.cross(closing, down)
         orientation = np.column_stack((np.cross(closing, approach), closing, approach))
-        grasp_position = center - 0.142 * approach
+        grasp_position = center - clearance * approach
         lower, upper = model.jnt_range[self.arm_ids].T
 
         def solve(position: np.ndarray, seed: np.ndarray) -> np.ndarray:
@@ -127,7 +130,8 @@ class GraspTrial:
                 raise ValueError("the target is outside the right-arm trial workspace")
             return fit.x
 
-        grasp = solve(grasp_position, GRASP_IK_SEED_RAD)
+        seed = DYNAMIC_GRASP_IK_SEED_RAD if dynamic_arm else GRASP_IK_SEED_RAD
+        grasp = solve(grasp_position, seed)
         pregrasp = solve(grasp_position - 0.075 * approach, grasp)
         lift = solve(grasp_position + np.array([0., 0., 0.05]), grasp)
         for fraction in np.linspace(0., 1., 17):
@@ -139,11 +143,18 @@ class GraspTrial:
                         raise ValueError("open hand has insufficient approach clearance")
         return {"pregrasp": pregrasp, "grasp": grasp, "lift": lift}
 
-    def run(self, plan: dict[str, np.ndarray], *, servo: bool) -> dict:
+    def run(self, plan: dict[str, np.ndarray], *, servo: bool, dynamic_arm: bool = False) -> dict:
         model = self.model
         data = mujoco.MjData(model)
         data.qpos[:] = self.home.qpos
         data.eq_active[self.loops] = False
+        if dynamic_arm:
+            if not servo:
+                raise ValueError("dynamic arm trial requires torque-limited fingers")
+            arm_actuators = self._configure_position_actuators()
+            actuator_joints = model.actuator_trnid[arm_actuators, 0]
+            actuator_qpos = model.jnt_qposadr[actuator_joints]
+            actuator_dofs = model.jnt_dofadr[actuator_joints]
         controlled_joint_ids = [self.master] + [
             joint for joint, source, _ in self.mimics if source == self.master
         ]
@@ -162,6 +173,7 @@ class GraspTrial:
         velocity = np.zeros(model.nv)
         timestep = model.opt.timestep
         phases = {}
+        cube_body = model.geom_bodyid[self.cube_geom]
         for label, goal, angle, duration in (
             ("pregrasp", plan["pregrasp"], OPEN_ANGLE_RAD, 1.0),
             ("approach", plan["grasp"], OPEN_ANGLE_RAD, 0.65),
@@ -178,15 +190,21 @@ class GraspTrial:
             arm_table_contacts: set[str] = set()
             cube_contact_geoms: set[str] = set()
             peak_tip_force = 0.0
+            max_arm_error = 0.0
+            max_wrist_displacement = 0.0
             for step in range(1, steps + 1):
                 fraction = step / steps
                 smooth = fraction * fraction * (3 - 2 * fraction)
                 command = self.home.qpos.copy()
                 command[self.arm_qpos] = start_arm + smooth * (goal - start_arm)
                 self._set_fingers(command, start_angle + smooth * (angle - start_angle))
-                mujoco.mj_differentiatePos(model, velocity, timestep, last_qpos, command)
-                data.qpos[fixed_qpos] = command[fixed_qpos]
-                data.qvel[fixed_qvel] = velocity[fixed_qvel]
+                if dynamic_arm:
+                    data.ctrl[arm_actuators] = command[actuator_qpos]
+                    data.qfrc_applied[actuator_dofs] = data.qfrc_bias[actuator_dofs]
+                else:
+                    mujoco.mj_differentiatePos(model, velocity, timestep, last_qpos, command)
+                    data.qpos[fixed_qpos] = command[fixed_qpos]
+                    data.qvel[fixed_qvel] = velocity[fixed_qvel]
                 if servo:
                     force = 22.0 * (command[self.master_qpos] - data.qpos[self.master_qpos])
                     force -= 0.18 * data.qvel[self.master_dof]
@@ -198,6 +216,17 @@ class GraspTrial:
                 bilateral_samples += min(forces.get(finger, 0.0) for finger in ("inner", "outer")) > 0.1
                 table_samples += forces.get("table", 0.0) > 0.1
                 peak_tip_force = max(peak_tip_force, forces.get("inner", 0.0), forces.get("outer", 0.0))
+                max_arm_error = max(
+                    max_arm_error, float(np.max(np.abs(command[self.arm_qpos] - data.qpos[self.arm_qpos])))
+                )
+                wrist_position = data.xmat[self.base].reshape(3, 3).T @ (
+                    data.xpos[cube_body] - data.xpos[self.base]
+                )
+                if step == 1:
+                    initial_wrist_position = wrist_position
+                max_wrist_displacement = max(
+                    max_wrist_displacement, float(np.linalg.norm(wrist_position - initial_wrist_position))
+                )
                 position = data.qpos[self.cube_qpos : self.cube_qpos + 3].tolist()
                 mujoco.mj_step(model, data)
                 if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
@@ -211,6 +240,8 @@ class GraspTrial:
                 "table_support_samples": int(table_samples),
                 "last_contact_normal_forces_n": forces,
                 "peak_tip_normal_force_n": peak_tip_force,
+                "max_right_arm_tracking_error_rad": max_arm_error,
+                "max_cube_displacement_in_wrist_m": max_wrist_displacement,
                 "cube_contact_geoms": sorted(cube_contact_geoms),
                 "arm_table_contact_geoms": sorted(arm_table_contacts),
             }
@@ -221,8 +252,11 @@ class GraspTrial:
         base_contact = any(
             "gripper_r_base_link_collision" in phase["cube_contact_geoms"] for phase in phases.values()
         )
+        joint_mode = "torque_limited_fingers" if servo else "prescribed_positions"
+        if dynamic_arm:
+            joint_mode = "position_servos_and_torque_limited_fingers"
         return {
-            "joint_mode": "torque_limited_fingers" if servo else "prescribed_positions",
+            "joint_mode": joint_mode,
             "gripper_angle_rad": {"open": OPEN_ANGLE_RAD, "close_target": closed},
             "gripper_torque_limit_nm": SERVO_TORQUE_LIMIT_NM if servo else None,
             "commanded_lift_m": 0.05,
@@ -238,6 +272,32 @@ class GraspTrial:
             ),
             "phases": phases,
         }
+
+    def _configure_position_actuators(self) -> np.ndarray:
+        """Configure existing joint motors as bounded MuJoCo position servos."""
+        model = self.model
+        actuators = []
+        for actuator_id in range(model.nu):
+            joint_id = model.actuator_trnid[actuator_id, 0]
+            if joint_id == self.master:
+                continue
+            if model.actuator_trntype[actuator_id] != mujoco.mjtTrn.mjTRN_JOINT:
+                raise ValueError("expected joint actuators on the G2 model")
+            joint_name = model.joint(joint_id).name
+            if "_body_" in joint_name:
+                kp, kv, limit = 1000.0, 44.0, 150.0
+            elif "_gripper_" in joint_name:
+                kp, kv, limit = 18.0, 0.18, 1.0
+            else:
+                kp, kv, limit = 800.0, 35.0, 90.0
+            model.actuator_gaintype[actuator_id] = mujoco.mjtGain.mjGAIN_FIXED
+            model.actuator_biastype[actuator_id] = mujoco.mjtBias.mjBIAS_AFFINE
+            model.actuator_gainprm[actuator_id, 0] = kp
+            model.actuator_biasprm[actuator_id, :3] = [0.0, -kp, -kv]
+            model.actuator_forcelimited[actuator_id] = True
+            model.actuator_forcerange[actuator_id] = [-limit, limit]
+            actuators.append(actuator_id)
+        return np.array(actuators, dtype=int)
 
     def _contact_forces(
         self, data: mujoco.MjData, arm_table_contacts: set[str], cube_contact_geoms: set[str]
@@ -289,6 +349,9 @@ def main() -> None:
     model.dof_damping[finger_dofs] = 0.03
     mujoco.mj_setConst(model, mujoco.MjData(model))
     servo = trial.run(plan, servo=True)
+    dynamic_plan = trial.plan(center, rotation, dynamic_arm=True)
+    prescribed_arm = trial.run(dynamic_plan, servo=True)
+    dynamic = trial.run(dynamic_plan, servo=True, dynamic_arm=True)
     result = {
         "scene_seed": scenario["seed"],
         "source_observation_ref": reference,
@@ -297,9 +360,12 @@ def main() -> None:
         "suspended_gripper_ball_joint_constraints": [model.equality(i).name for i in trial.loops],
         "position_trial": position,
         "torque_trial": servo,
+        "dynamic_arm_waypoints_rad": {name: values.tolist() for name, values in dynamic_plan.items()},
+        "dynamic_waypoints_prescribed_arm_trial": prescribed_arm,
+        "dynamic_arm_trial": dynamic,
     }
     args.output.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-    for report in (position, servo):
+    for report in (position, servo, dynamic):
         print(report["joint_mode"], report["bilateral_lift_and_release"], report["held_height_above_start_m"])
 
 
