@@ -5,10 +5,12 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from cube_kinematics import KinematicCube
 from cube_vision import RGBDCubeDetector, StableCubeTracker
 from scripts.compare_g2_grasp_contact import _load_motion_checkpoint
 from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
 from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
+from scripts.run_g2_contact_turn import HINGE_NAME, build_fixture, measure_facelets
 from scripts.run_mujoco_scenario import run_scenario
 
 
@@ -39,6 +41,32 @@ def _minimal_robot_model(path):
 ''',
         encoding="utf-8",
     )
+
+
+def test_passive_turn_fixture_maps_stickers_to_the_correct_layer(tmp_path):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    scene = tmp_path / "scene.xml"
+    manifest = create_scene(
+        robot, scene, mode="stationary_random", seed=41,
+        table_center=(0.9, 0.0, 0.69), cube_region=DEFAULT_CUBE_REGION,
+    )
+    model = build_fixture(scene)
+    data = mujoco.MjData(model)
+    hinge = model.joint(HINGE_NAME).id
+    layer = model.body("passive_layer").id
+    assert hinge not in model.actuator_trnid[:, 0]
+    assert sum(
+        model.geom(i).name.startswith("sticker_")
+        for i in np.flatnonzero(model.geom_bodyid == layer)
+    ) == 21
+    mujoco.mj_forward(model, data)
+    assert measure_facelets(model, data) == manifest["facelets_urfdlb"]
+    for move, angle in (("U", -np.pi / 2), ("U'", np.pi / 2)):
+        data.qpos[model.jnt_qposadr[hinge]] = angle
+        mujoco.mj_forward(model, data)
+        expected = KinematicCube.from_facelets(manifest["facelets_urfdlb"]).apply_move(move)
+        assert measure_facelets(model, data) == expected.facelets
 
 
 def test_scene_generation_is_seeded_legal_and_loadable(tmp_path):
