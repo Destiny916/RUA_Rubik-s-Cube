@@ -276,6 +276,13 @@ WSL 使用 Linux 虚拟环境和生成于 WSL 的场景 XML，设置 `MUJOCO_GL=
 
 两端的持件移动、转面和转后观察均无桌面接触或非预期碰撞。转后的完整几何状态与确定性 U 结果一致。视觉验收仍以仿真几何提供的转前完整状态作为参考。全量 pytest 两端各通过 262 项。
 
+## 转后放置
+
+用静止 seed 41 场景运行 `python -m scripts.run_g2_layered_tabletop <场景.xml> --turn-u --place-after-turn --output <报告.json>`。单次 U 通过视觉验收后，左手用双腕 RGB-D 重新估计持件姿态，将魔方转到侧面着桌的姿态。桌面连续支撑 0.7 秒后才张爪，再在桌面支撑下退让。报告同时保留转面结果、放置结果和最终几何状态。
+
+Windows 与 WSL Ubuntu 24.04.5 EGL 均完成张爪和退让。两端张爪期间桌面支撑为 700/700，退让期间为 900/900。末帧魔方中心高约 0.75248 m，无夹指接触。最终 54 格与转后状态一致，两端 pytest 各通过 262 项。运动 seed 123 的放置接近轨迹仍待验证。
+
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。

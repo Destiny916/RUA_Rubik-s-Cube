@@ -260,8 +260,9 @@ MOTION_TURN_WSL_PREGRASP_SEED_RAD = np.array([
 class TabletopTurn(LowerLayerHandoff):
     """Follow the visual handoff with one contact-driven U in the same simulation."""
 
-    def __init__(self, pickup, *, motion=False):
+    def __init__(self, pickup, *, motion=False, place=False):
         super().__init__(pickup, motion=motion)
+        self.place = place
         self.right_tips = {geom for geom, index in self.tip_index.items() if index >= 2}
         self.turn_in_progress = False
 
@@ -355,7 +356,82 @@ class TabletopTurn(LowerLayerHandoff):
                 and vision["verified"]
             ),
         }
+        if self.place and turn_result["success"]:
+            try:
+                turn_result["placement"] = self._place_cube(data, command, move, center_hint)
+            except ValueError as error:
+                turn_result["placement"] = {"success": False, "reason": str(error)}
         return {**observation, "turn": turn_result}
+
+    def _place_cube(self, data, command, move, center_hint):
+        model, pickup = self.model, self.pickup
+        with mujoco.Renderer(model, width=640, height=480) as renderer:
+            views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+        obs = RGBDFaceletDecoder().decode_multiview(views, cube_center_hint_world=center_hint)
+        if obs.cube_center_world is None or obs.cube_rotation_world is None:
+            raise ValueError(obs.reason or "placement_pose_unavailable")
+
+        center = np.asarray(obs.cube_center_world)
+        rotation = np.asarray(obs.cube_rotation_world)
+        wrist_in_cube = rotation.T @ data.xmat[self.left_base].reshape(3, 3)
+        wrist_offset = rotation.T @ (data.xpos[self.left_base] - center)
+        table = pickup.table_geom
+        surface = data.geom_xpos[table, 2] + model.geom_size[table, 2]
+        target = np.array([center[0] + 0.02, center[1], surface + 0.0275])
+        # Place on a side face so the support wrist and forearm clear the table.
+        heading = np.arctan2(rotation[1, 0], rotation[0, 0])
+        roll, yaw_offset = (-90.0, 0.0) if self.motion else (90.0, -0.8)
+        orientation = (
+            Rotation.from_euler("z", heading + yaw_offset).as_matrix()
+            @ Rotation.from_euler("x", roll, degrees=True).as_matrix()
+        )
+        proxy = copy(data)
+        approach = _solve_wrist(
+            model, proxy, self.left_arm, self.left_base,
+            target + orientation @ wrist_offset + [0.0, 0.0, 0.055],
+            orientation @ wrist_in_cube, data.qpos[self.left_qpos],
+        )
+        lowered = _solve_wrist(
+            model, proxy, self.left_arm, self.left_base,
+            target + orientation @ wrist_offset - [0.0, 0.0, 0.0045],
+            orientation @ wrist_in_cube, approach,
+        )
+
+        above = command.copy()
+        above[self.left_qpos] = approach
+        down = above.copy()
+        down[self.left_qpos] = lowered
+        pose = {"center_world_m": obs.cube_center_world, "rotation_world": obs.cube_rotation_world}
+        self._check_carry_path(data, command, above, pose)
+        self._check_carry_path(data, above, down, pose, allow_cube_table=True)
+        move("placement_approach", 3.0, above, require_left=True)
+        move("placement_lower", 1.8, down, allow_table_support=True)
+        seated = move("placement_hold", 0.7, down, allow_table_support=True)
+        if seated["table_samples"] != seated["samples"]:
+            raise ValueError("placement_table_support_unconfirmed")
+
+        open_target = down.copy()
+        open_target[self.left_jaw] = OPEN_ANGLE_RAD
+        opened = move("placement_open", 0.7, open_target, allow_table_support=True)
+        retreat_target = above.copy()
+        retreat_target[self.left_jaw] = OPEN_ANGLE_RAD
+        retreated = move("placement_retreat", 0.9, retreat_target, allow_table_support=True)
+        mujoco.mj_forward(model, data)
+        loads, on_table = self._contacts(data, set())
+        twist = data.qvel[pickup.cube_dof : pickup.cube_dof + 6]
+        speed, spin = float(np.linalg.norm(twist[:3])), float(np.linalg.norm(twist[3:]))
+        if (
+            not on_table or np.any(loads > MIN_CONTACT_N)
+            or opened["table_samples"] != opened["samples"]
+            or retreated["table_samples"] != retreated["samples"]
+            or speed > 0.01 or spin > 0.08
+        ):
+            raise ValueError("placement_release_unconfirmed")
+        return {
+            "success": True, "table_supported": on_table, "open_table_samples": opened["table_samples"],
+            "linear_speed_m_s": speed, "angular_speed_rad_s": spin,
+            "center_world_m": data.xpos[self.cube_body].tolist(),
+        }
 
     def _plan_turn_support(self, data, observation):
         center = np.asarray(observation["center_world_m"])
@@ -373,7 +449,7 @@ class TabletopTurn(LowerLayerHandoff):
             workcell_rotation @ wrist_in_cube, data.qpos[self.left_qpos],
         )
 
-    def _check_carry_path(self, data, command, target, observation):
+    def _check_carry_path(self, data, command, target, observation, *, allow_cube_table=False):
         model, pickup = self.model, self.pickup
         proxy = copy(data)
         left_rotation = data.xmat[self.left_base].reshape(3, 3)
@@ -384,6 +460,7 @@ class TabletopTurn(LowerLayerHandoff):
         obstacle_pairs = [
             (geom, obstacle) for geom in self.left_geoms | pickup.cube_contact_geoms
             for obstacle in self.right_geoms | {pickup.table_geom}
+            if not (allow_cube_table and geom in pickup.cube_contact_geoms and obstacle == pickup.table_geom)
         ]
         obstacle_pairs.extend((geom, self.layer) for geom in self.left_geoms)
         cube_address = pickup.cube_qpos
@@ -449,8 +526,10 @@ def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
 
 def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
-    turn_u: bool = False,
+    turn_u: bool = False, place_after_turn: bool = False,
 ) -> dict:
+    if place_after_turn and not turn_u:
+        raise ValueError("placement requires the contact-turn trial")
     manifest = json.loads(scene.with_suffix(".json").read_text(encoding="utf-8"))
     if not validate_facelets(manifest["facelets_urfdlb"]):
         raise ValueError("the scene manifest must describe a legal cube")
@@ -480,7 +559,7 @@ def run_trial(
     if preferred_observation is None:
         preferred_observation = "higher_wide" if motion else "nominal"
     if turn_u:
-        handoff = TabletopTurn(pickup, motion=motion)
+        handoff = TabletopTurn(pickup, motion=motion, place=place_after_turn)
     elif lower_layer:
         handoff = LowerLayerHandoff(pickup, motion=motion)
     else:
@@ -492,13 +571,20 @@ def run_trial(
         final_facelets = None
     expected = manifest["facelets_urfdlb"]
     turn_succeeded = True
+    placement_succeeded = not place_after_turn
     if turn_u:
         expected = KinematicCube.from_facelets(expected).apply_move("U").facelets
         turn = handoff_report.get("unlocked_wrist_observation", {}).get("turn", {})
         turn_succeeded = turn.get("success", False)
         report["requested_move"] = "U"
+        if place_after_turn:
+            placement = turn.get("placement", {})
+            placement_succeeded = placement.get("success", False)
+            if "reason" in placement:
+                report["reason"] = placement["reason"]
     report.update(
-        success=handoff_report["handoff_succeeded"] and turn_succeeded and final_facelets == expected,
+        success=handoff_report["handoff_succeeded"] and turn_succeeded and placement_succeeded
+        and final_facelets == expected,
         handoff=handoff_report, grasp_observation_ref=reference,
         final_time_s=float(data.time), final_geometry_facelets=final_facelets,
     )
@@ -514,13 +600,16 @@ def main() -> None:
         help="Transfer support to the lower two layers and check that the passive hinge can be unlocked.",
     )
     parser.add_argument("--turn-u", action="store_true", help="Continue the lower-layer handoff with one U turn.")
+    parser.add_argument("--place-after-turn", action="store_true", help="Put the verified cube down after turning.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if (args.lower_layer or args.turn_u) and args.preferred_observation:
         parser.error("the lower-layer and turn trials use their own observation poses")
+    if args.place_after_turn and not args.turn_u:
+        parser.error("--place-after-turn requires --turn-u")
     report = run_trial(
         args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer,
-        turn_u=args.turn_u,
+        turn_u=args.turn_u, place_after_turn=args.place_after_turn,
     )
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(report["mode"], report["success"], report.get("reason") or report.get("handoff", {}).get("reason", ""))
