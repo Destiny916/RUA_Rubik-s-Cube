@@ -6,6 +6,7 @@ import pytest
 from PIL import Image
 
 from cube_vision import RGBDCubeDetector, StableCubeTracker
+from scripts.compare_g2_grasp_contact import _load_motion_checkpoint
 from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
 from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
 from scripts.run_mujoco_scenario import run_scenario
@@ -138,6 +139,19 @@ def test_scenario_reaches_stability_with_rgbd_frames(tmp_path, mode, move_durati
     assert report["image_shapes"]["wrist_right_rgbd"]["depth"] == [480, 640]
     assert list(output.glob("wrist_left_rgbd_*.png"))
     assert list(output.glob("wrist_right_rgbd_*_depth.npy"))
+    if mode == "motion_then_stop":
+        reference = report["observations"][-1]["target_report"]["observation_ref"]
+        qpos, qvel = _load_motion_checkpoint(scene, report, reference)
+        np.testing.assert_allclose(qpos[:3], report["final_cube_position_world_m"])
+        assert np.linalg.norm(qvel) < 0.01
+        assert not np.allclose(
+            qpos[:2], report["observations"][0]["cube_position_world_m"][:2]
+        )
+        with pytest.raises(ValueError, match="final RGB-D observation"):
+            _load_motion_checkpoint(scene, report, "wrist-rgbd-000000")
+        scene.write_bytes(scene.read_bytes() + b"\n")
+        with pytest.raises(ValueError, match="scene XML"):
+            _load_motion_checkpoint(scene, report, reference)
 
 
 @pytest.mark.parametrize(

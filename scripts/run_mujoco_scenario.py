@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import math
 import random
@@ -206,6 +207,14 @@ def run_scenario(
         "facelets_urfdlb": manifest["facelets_urfdlb"],
         "stable_at_end": report_rows[-1]["stable"] if report_rows else False,
         "final_cube_position_world_m": report_rows[-1]["cube_position_world_m"] if report_rows else None,
+        # Restore the stopped object for the downstream simulation, while
+        # keeping its exact physical state out of the grasp planner.
+        "cube_checkpoint": {
+            "scene_sha256": sha256(scene_path.read_bytes()).hexdigest(),
+            "observation_ref": report_rows[-1]["target_report"]["observation_ref"],
+            "qpos": data.qpos[cube_qpos : cube_qpos + 7].tolist(),
+            "qvel": data.qvel[cube_qvel : cube_qvel + 6].tolist(),
+        },
         "observation_count": len(report_rows),
         "image_shapes": image_shapes,
         "observations": report_rows,

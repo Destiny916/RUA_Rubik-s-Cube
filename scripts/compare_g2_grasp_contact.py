@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -23,10 +24,15 @@ RIGHT_ARM = tuple(f"idx{61 + n}_arm_r_joint{n + 1}" for n in range(7))
 # Nominal branch found from the G2 home pose for the documented seed-41 scene.
 GRASP_IK_SEED_RAD = np.array([0.0165, -1.5742, 0.3591, -0.792, -0.4901, 0.7311, 0.9957])
 DYNAMIC_GRASP_IK_SEED_RAD = np.array([0.19012, -1.67176, 0.18335, -0.49946, -0.21868, 0.58902, 1.13220])
+# Alternate right-arm elbow and wrist configuration from the workspace sweep.
+ALTERNATE_GRASP_IK_SEED_RAD = np.array([0.17172, -1.73980, 0.30099, -0.42603, -0.41250, 0.23089, 1.17838])
 
 
 def _target_pose(report: dict) -> tuple[np.ndarray, np.ndarray, str]:
-    observation = report["observations"][-1]["target_report"]
+    latest = report["observations"][-1]
+    if latest["phase"] != "stopped":
+        raise ValueError("the final observation must be from the settled phase")
+    observation = latest["target_report"]
     duration = observation["stable_duration_s"]
     if not observation["tracked"] or not math.isfinite(duration) or duration < 0.8:
         raise ValueError("the last wrist RGB-D observation must show at least 0.8 s of stillness")
@@ -38,6 +44,25 @@ def _target_pose(report: dict) -> tuple[np.ndarray, np.ndarray, str]:
     if quaternion.shape != (4,) or not np.isclose(np.linalg.norm(quaternion), 1.0, atol=1e-3):
         raise ValueError("invalid target orientation")
     return center, Rotation.from_quat(quaternion).as_matrix(), observation["observation_ref"]
+
+
+def _load_motion_checkpoint(
+    scene: Path, scenario: dict, observation_ref: str
+) -> tuple[np.ndarray, np.ndarray]:
+    checkpoint = scenario.get("cube_checkpoint")
+    if not isinstance(checkpoint, dict):
+        raise ValueError("rerun the motion scenario to capture a cube checkpoint")
+    if checkpoint.get("scene_sha256") != sha256(scene.read_bytes()).hexdigest():
+        raise ValueError("the cube checkpoint does not match the scene XML")
+    if checkpoint.get("observation_ref") != observation_ref:
+        raise ValueError("the cube checkpoint does not match the final RGB-D observation")
+    qpos = np.asarray(checkpoint.get("qpos"), dtype=float)
+    qvel = np.asarray(checkpoint.get("qvel"), dtype=float)
+    if qpos.shape != (7,) or qvel.shape != (6,) or not np.isfinite(qpos).all() or not np.isfinite(qvel).all():
+        raise ValueError("invalid cube checkpoint coordinates")
+    if not np.isclose(np.linalg.norm(qpos[3:]), 1.0, atol=1e-6):
+        raise ValueError("invalid cube checkpoint orientation")
+    return qpos, qvel
 
 
 class GraspTrial:
@@ -110,6 +135,13 @@ class GraspTrial:
         if rotation[2, 2] < 0.98:
             raise ValueError("the grasp trial requires an upright cube")
         closing = -rotation[:, 0]
+        if dynamic_arm:
+            # A square footprint admits four equivalent grasps. Align the
+            # signed closing axis with the right arm's nominal IK branch.
+            closing = min(
+                (rotation[:, 0], -rotation[:, 0], rotation[:, 1], -rotation[:, 1]),
+                key=lambda axis: axis[1],
+            )
         down = np.array([0., 0., -1.])
         tilt, clearance = (0.25, 0.164) if dynamic_arm else (0.45, 0.142)
         approach = math.cos(tilt) * down + math.sin(tilt) * np.cross(closing, down)
@@ -130,23 +162,47 @@ class GraspTrial:
                 raise ValueError("the target is outside the right-arm trial workspace")
             return fit.x
 
-        seed = DYNAMIC_GRASP_IK_SEED_RAD if dynamic_arm else GRASP_IK_SEED_RAD
-        grasp = solve(grasp_position, seed)
-        pregrasp = solve(grasp_position - 0.075 * approach, grasp)
-        lift = solve(grasp_position + np.array([0., 0., 0.05]), grasp)
+        seeds = (
+            (DYNAMIC_GRASP_IK_SEED_RAD, ALTERNATE_GRASP_IK_SEED_RAD)
+            if dynamic_arm
+            else (GRASP_IK_SEED_RAD,)
+        )
+        for seed in seeds:
+            try:
+                grasp = solve(grasp_position, seed)
+                pregrasp = solve(grasp_position - 0.075 * approach, grasp)
+                lift = solve(grasp_position + np.array([0., 0., 0.05]), grasp)
+            except ValueError:
+                continue
+            if self._clear_approach(proxy, pregrasp, grasp):
+                return {"pregrasp": pregrasp, "grasp": grasp, "lift": lift}
+        raise ValueError("no right-arm grasp with sufficient approach clearance")
+
+    def _clear_approach(self, proxy: mujoco.MjData, pregrasp: np.ndarray, grasp: np.ndarray) -> bool:
         for fraction in np.linspace(0., 1., 17):
             proxy.qpos[self.arm_qpos] = pregrasp + fraction * (grasp - pregrasp)
-            mujoco.mj_kinematics(model, proxy)
+            mujoco.mj_kinematics(self.model, proxy)
             for geom in self.hand_geoms:
                 for obstacle in (self.cube_geom, self.table_geom):
-                    if mujoco.mj_geomDistance(model, proxy, geom, obstacle, 1.0, None) < 0.001:
-                        raise ValueError("open hand has insufficient approach clearance")
-        return {"pregrasp": pregrasp, "grasp": grasp, "lift": lift}
+                    if mujoco.mj_geomDistance(self.model, proxy, geom, obstacle, 1.0, None) < 0.001:
+                        return False
+        return True
 
-    def run(self, plan: dict[str, np.ndarray], *, servo: bool, dynamic_arm: bool = False) -> dict:
+    def run(
+        self,
+        plan: dict[str, np.ndarray],
+        *,
+        servo: bool,
+        dynamic_arm: bool = False,
+        cube_checkpoint: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> dict:
         model = self.model
         data = mujoco.MjData(model)
         data.qpos[:] = self.home.qpos
+        if cube_checkpoint is not None:
+            data.qpos[self.cube_qpos : self.cube_qpos + 7] = cube_checkpoint[0]
+            data.qvel[self.cube_dof : self.cube_dof + 6] = cube_checkpoint[1]
+        initial_cube_position = data.qpos[self.cube_qpos : self.cube_qpos + 3].tolist()
         data.eq_active[self.loops] = False
         if dynamic_arm:
             if not servo:
@@ -260,6 +316,7 @@ class GraspTrial:
             "gripper_angle_rad": {"open": OPEN_ANGLE_RAD, "close_target": closed},
             "gripper_torque_limit_nm": SERVO_TORQUE_LIMIT_NM if servo else None,
             "commanded_lift_m": 0.05,
+            "initial_simulated_cube_position_world_m": initial_cube_position,
             "held_height_above_start_m": height_gain,
             "gripper_base_contact": base_contact,
             "bilateral_lift_and_release": (
@@ -330,15 +387,27 @@ def main() -> None:
     args = parser.parse_args()
     manifest = json.loads(args.scene.with_suffix(".json").read_text(encoding="utf-8"))
     scenario = json.loads(args.scenario_report.read_text(encoding="utf-8"))
-    if scenario["mode"] != "stationary_random":
-        parser.error("this trial starts from the stationary G2 scene")
     if any(scenario[key] != manifest[key] for key in ("mode", "seed", "facelets_urfdlb")):
         parser.error("the scenario report does not match the scene manifest")
-    center, rotation, reference = _target_pose(scenario)
+    motion = scenario["mode"] == "motion_then_stop"
+    try:
+        center, rotation, reference = _target_pose(scenario)
+        checkpoint = _load_motion_checkpoint(args.scene, scenario, reference) if motion else None
+    except ValueError as exc:
+        parser.error(str(exc))
     model = mujoco.MjModel.from_xml_path(str(args.scene))
     trial = GraspTrial(model)
-    plan = trial.plan(center, rotation)
-    position = trial.run(plan, servo=False)
+    result = {
+        "scene_mode": scenario["mode"],
+        "scene_seed": scenario["seed"],
+        "source_observation_ref": reference,
+        "vision_position_world_m": center.tolist(),
+        "suspended_gripper_ball_joint_constraints": [model.equality(i).name for i in trial.loops],
+    }
+    if not motion:
+        plan = trial.plan(center, rotation)
+        result["planned_arm_waypoints_rad"] = {name: values.tolist() for name, values in plan.items()}
+        result["position_trial"] = trial.run(plan, servo=False)
 
     # Keep the original contact meshes and mimic equalities. Add explicit
     # reflected inertia and damping to stabilize the torque-limited comparison.
@@ -348,24 +417,21 @@ def main() -> None:
     model.dof_armature[finger_dofs] = 0.001
     model.dof_damping[finger_dofs] = 0.03
     mujoco.mj_setConst(model, mujoco.MjData(model))
-    servo = trial.run(plan, servo=True)
+    if not motion:
+        result["torque_trial"] = trial.run(plan, servo=True)
     dynamic_plan = trial.plan(center, rotation, dynamic_arm=True)
-    prescribed_arm = trial.run(dynamic_plan, servo=True)
-    dynamic = trial.run(dynamic_plan, servo=True, dynamic_arm=True)
-    result = {
-        "scene_seed": scenario["seed"],
-        "source_observation_ref": reference,
-        "vision_position_world_m": center.tolist(),
-        "planned_arm_waypoints_rad": {name: values.tolist() for name, values in plan.items()},
-        "suspended_gripper_ball_joint_constraints": [model.equality(i).name for i in trial.loops],
-        "position_trial": position,
-        "torque_trial": servo,
-        "dynamic_arm_waypoints_rad": {name: values.tolist() for name, values in dynamic_plan.items()},
-        "dynamic_waypoints_prescribed_arm_trial": prescribed_arm,
-        "dynamic_arm_trial": dynamic,
-    }
+    result["dynamic_arm_waypoints_rad"] = {name: values.tolist() for name, values in dynamic_plan.items()}
+    result["dynamic_waypoints_prescribed_arm_trial"] = trial.run(
+        dynamic_plan, servo=True, cube_checkpoint=checkpoint
+    )
+    result["dynamic_arm_trial"] = trial.run(
+        dynamic_plan, servo=True, dynamic_arm=True, cube_checkpoint=checkpoint
+    )
     args.output.write_text(json.dumps(result, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-    for report in (position, servo, dynamic):
+    for name in ("position_trial", "torque_trial", "dynamic_waypoints_prescribed_arm_trial", "dynamic_arm_trial"):
+        if name not in result:
+            continue
+        report = result[name]
         print(report["joint_mode"], report["bilateral_lift_and_release"], report["held_height_above_start_m"])
 
 
