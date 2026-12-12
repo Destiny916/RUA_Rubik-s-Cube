@@ -43,7 +43,7 @@ IK_SEEDS = {
 }
 
 
-def _fixture_tree(scene_path: Path) -> ET.ElementTree:
+def _fixture_tree(scene_path: Path, *, keep_free_joint: bool = False) -> ET.ElementTree:
     """Build a passive hinge from the stickered G2 tabletop scene."""
     scene = ET.parse(scene_path)
     cube = scene.find(".//body[@name='rubiks_cube']")
@@ -53,8 +53,9 @@ def _fixture_tree(scene_path: Path) -> ET.ElementTree:
     base = cube.find("geom[@name='cube_core_geom']")
     if freejoint is None or base is None:
         raise ValueError("the G2 cube is missing its free joint or core geometry")
-    cube.remove(freejoint)
-    cube.set("pos", " ".join(map(str, FIXTURE_CENTER_M)))
+    if not keep_free_joint:
+        cube.remove(freejoint)
+        cube.set("pos", " ".join(map(str, FIXTURE_CENTER_M)))
     base.set("pos", "0 0 -0.009166667")
     base.set("size", "0.0275 0.0275 0.018333333")
     layer = ET.SubElement(cube, "body", {"name": "passive_layer"})

@@ -66,11 +66,14 @@ def _solve_wrist(model, proxy, joints, wrist, position, orientation, seed):
 class HandoffTrial:
     """Continue a verified pickup in the same simulation without resetting the cube."""
 
-    def __init__(self, pickup: GraspTrial, preferred_observation: str = "nominal"):
+    def __init__(
+        self, pickup: GraspTrial, preferred_observation: str = "nominal", *, approaches=None,
+    ):
         self.pickup = pickup
         self.model = pickup.model
+        self.approaches = LEFT_APPROACHES if approaches is None else approaches
         self.observation_order = (
-            preferred_observation, *(name for name in LEFT_APPROACHES if name != preferred_observation)
+            preferred_observation, *(name for name in self.approaches if name != preferred_observation)
         )
         model = self.model
         self.left_arm = [model.joint(f"idx{21 + i}_arm_l_joint{i + 1}").id for i in range(7)]
@@ -90,7 +93,7 @@ class HandoffTrial:
 
     def _left_path_clear(self, proxy, start, goal):
         model = self.model
-        obstacles = self.right_geoms | {self.pickup.table_geom, self.pickup.cube_geom}
+        obstacles = self.right_geoms | self.pickup.cube_contact_geoms | {self.pickup.table_geom}
         for fraction in np.linspace(0, 1, 17):
             proxy.qpos[self.left_qpos] = start + fraction * (goal - start)
             mujoco.mj_kinematics(model, proxy)
@@ -231,7 +234,7 @@ class HandoffTrial:
         try:
             with mujoco.Renderer(model, height=480, width=640) as renderer:
                 for index, candidate in enumerate(self.observation_order):
-                    offset, heading, standoff = LEFT_APPROACHES[candidate]
+                    offset, heading, standoff = self.approaches[candidate]
                     label = "left_pregrasp" if index == 0 else f"left_pregrasp_{index + 1}"
                     try:
                         pregrasp = self._plan_left_observation(copy(data), offset)
@@ -265,10 +268,18 @@ class HandoffTrial:
                 proxy = copy(data)
                 mujoco.mj_kinematics(model, proxy)
                 right_rotation = proxy.xmat[pickup.base].reshape(3, 3).copy()
-                retreat = proxy.xpos[pickup.base] - 0.065 * right_rotation[:, 2]
-                right_target = _solve_wrist(
-                    model, proxy, pickup.arm_ids, pickup.base, retreat, right_rotation, command[right_qpos]
-                )
+                wrist_position = proxy.xpos[pickup.base].copy()
+                for distance in (0.065, 0.045):
+                    retreat = wrist_position - distance * right_rotation[:, 2]
+                    try:
+                        right_target = _solve_wrist(
+                            model, proxy, pickup.arm_ids, pickup.base, retreat, right_rotation, command[right_qpos]
+                        )
+                    except ValueError:
+                        continue
+                    break
+                else:
+                    raise ValueError("right_retreat_outside_workspace")
                 goal = command.copy()
                 goal[pickup.master_qpos] = OPEN_ANGLE_RAD
                 advance("right_release", 0.6, goal)
@@ -293,6 +304,7 @@ class HandoffTrial:
             "left_observation_joint_target_rad": pregrasp.tolist(),
             "left_approach_heading_rad": heading,
             "left_grasp_standoff_m": standoff,
+            "right_retreat_distance_m": distance,
             "left_observation_approach": candidate,
             "rejected_approaches": rejected_approaches,
             "phases": phases,
@@ -311,12 +323,15 @@ class HandoffTrial:
             if (
                 (pair & self.left_geoms and pair & self.right_geoms)
                 or (pickup.table_geom in pair and pair & arm_geoms)
-                or (pickup.cube_geom in pair and pair & self.gripper_bases)
+                or (pair & pickup.cube_contact_geoms and pair & self.gripper_bases)
             ):
                 collisions.add("/".join(sorted(model.geom(i).name for i in pair)))
-            if pickup.cube_geom not in pair:
+            if first in pickup.cube_contact_geoms and second not in pickup.cube_contact_geoms:
+                other = second
+            elif second in pickup.cube_contact_geoms and first not in pickup.cube_contact_geoms:
+                other = first
+            else:
                 continue
-            other = second if first == pickup.cube_geom else first
             if other == pickup.table_geom:
                 table = True
             if other in self.tip_index:

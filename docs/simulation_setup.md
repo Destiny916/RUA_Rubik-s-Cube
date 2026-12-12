@@ -199,6 +199,26 @@ WSL 使用 Linux 虚拟环境里的 Python、WSL 生成的同种场景和 `MUJOC
 
 完整几何终态均与确定性 `U` 结果逐格一致。双腕视觉验收只使用实际渲染的 RGB-D，并能区分另外 17 种标准单面动作。抓取仍使用已知工位初始位姿。右臂拧面的中心与轴向来自转前实拍的双腕 RGB-D，右腕也使用同一个视觉中心重新瞄准。转后读面用转前中心限制贴纸网格搜索，候选中心偏移最多半格。贴纸颜色仍从转后图像读取。验收使用几何状态作为转前完整输入。指尖摩擦系数和转面轨迹补偿量仍需真机标定。场景随机取件和交接后的连续转面、第六面补读以及放置仍待接入。
 
+## 同一仿真中的分层魔方跟踪、抓取和交接
+
+从前文生成的桌面场景直接运行。程序在启动跟踪前为魔方加入被动顶层铰链和搬运时的对齐约束。在同一份 MuJoCo 状态内生成物体运动、采集双腕 RGB-D、等待至少 0.8 秒视觉静止、抓取和交接。检测到静止后，抓取规划只使用最后一帧报告的视觉位姿。交接后用贴纸几何核对合法的初始面片是否保持一致。
+
+```powershell
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\stationary.xml" --output "$build\layered_stationary.json"
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\motion.xml" --output "$build\layered_motion.json"
+```
+
+WSL 使用 Linux 虚拟环境、Linux 生成的 XML 和 `MUJOCO_GL=egl`。运动模式加 `--preferred-observation lower_shallow`。静止模式使用默认参数。默认右手退让 65 mm，逆运动学无解时尝试 45 mm，并继续检查接触。
+
+| 场景 | Windows | WSL Ubuntu 24.04.5 EGL |
+|---|---:|---:|
+| 静止 seed 41 交接前抬升 | 46.98 mm | 46.65 mm |
+| 运动后停止 seed 123 交接前抬升 | 46.55 mm | 46.11 mm |
+| 每次交接的四指共同持有采样 | 400 / 400 | 400 / 400 |
+| 每次交接的左手独立保持采样 | 800 / 800 | 800 / 800 |
+
+四次试验的 54 格几何状态均保持一致。电脑环境、观察位和接触模型会影响交接后的姿态。运动模式最终保持期间魔方相对左腕的最大位移在 Windows 为 12.42 mm，在 WSL 为 0.21 mm。转层前应重新估计魔方位姿并确认支撑手避开待转层。此流程目前运行到交接和保持，顶层约束在搬运阶段保持启用。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。

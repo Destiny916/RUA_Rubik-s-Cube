@@ -91,6 +91,10 @@ class GraspTrial:
         self.arm_qpos = model.jnt_qposadr[self.arm_ids]
         self.base = model.body("gripper_r_base_link").id
         self.cube_geom = model.geom("cube_core_geom").id
+        layer_geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "layer_contact")
+        self.cube_contact_geoms = {self.cube_geom}
+        if layer_geom >= 0:
+            self.cube_contact_geoms.add(layer_geom)
         self.table_geom = model.geom("table").id
         self.tip_geoms = {
             model.geom(f"gripper_r_{finger}_link4_collision").id: finger
@@ -110,6 +114,7 @@ class GraspTrial:
             (int(model.eq_obj1id[i]), int(model.eq_obj2id[i]), model.eq_data[i, :5].copy())
             for i in range(model.neq)
             if model.eq_type[i] == mujoco.mjtEq.mjEQ_JOINT
+            and model.eq_obj2id[i] >= 0
             and model.joint(model.eq_obj2id[i]).name in {
                 "idx31_gripper_l_inner_joint1", "idx71_gripper_r_inner_joint1"
             }
@@ -135,7 +140,8 @@ class GraspTrial:
             )
 
     def plan(
-        self, center: np.ndarray, rotation: np.ndarray, *, dynamic_arm: bool = False
+        self, center: np.ndarray, rotation: np.ndarray, *,
+        dynamic_arm: bool = False, dynamic_tilt_rad: float = 0.25,
     ) -> dict[str, np.ndarray]:
         # The proxy cube lives in separate data. Its pose comes only from RGB-D.
         model, proxy = self.model, mujoco.MjData(self.model)
@@ -154,7 +160,7 @@ class GraspTrial:
                 key=lambda axis: axis[1],
             )
         down = np.array([0., 0., -1.])
-        tilt, clearance = (0.25, 0.164) if dynamic_arm else (0.45, 0.142)
+        tilt, clearance = (dynamic_tilt_rad, 0.164) if dynamic_arm else (0.45, 0.142)
         approach = math.cos(tilt) * down + math.sin(tilt) * np.cross(closing, down)
         orientation = np.column_stack((np.cross(closing, approach), closing, approach))
         grasp_position = center - clearance * approach
@@ -194,7 +200,7 @@ class GraspTrial:
             proxy.qpos[self.arm_qpos] = pregrasp + fraction * (grasp - pregrasp)
             mujoco.mj_kinematics(self.model, proxy)
             for geom in self.hand_geoms:
-                for obstacle in (self.cube_geom, self.table_geom):
+                for obstacle in self.cube_contact_geoms | {self.table_geom}:
                     if mujoco.mj_geomDistance(self.model, proxy, geom, obstacle, 1.0, None) < 0.001:
                         return False
         return True
@@ -206,13 +212,19 @@ class GraspTrial:
         servo: bool,
         dynamic_arm: bool = False,
         cube_checkpoint: tuple[np.ndarray, np.ndarray] | None = None,
+        data: mujoco.MjData | None = None,
         on_hold: Callable[[mujoco.MjData, np.ndarray], dict] | None = None,
     ) -> dict:
         if on_hold is not None and not dynamic_arm:
             raise ValueError("a held-cube continuation requires dynamic arm control")
         model = self.model
-        data = mujoco.MjData(model)
-        data.qpos[:] = self.home.qpos
+        if data is None:
+            data = mujoco.MjData(model)
+            data.qpos[:] = self.home.qpos
+        elif cube_checkpoint is not None:
+            raise ValueError("live physics and a restored cube checkpoint are mutually exclusive")
+        elif not dynamic_arm:
+            raise ValueError("live physics requires dynamic arm control")
         if cube_checkpoint is not None:
             data.qpos[self.cube_qpos : self.cube_qpos + 7] = cube_checkpoint[0]
             data.qvel[self.cube_dof : self.cube_dof + 6] = cube_checkpoint[1]
@@ -393,9 +405,12 @@ class GraspTrial:
                 name = self.model.geom(other).name
                 if name.startswith(("arm_", "gripper_")):
                     arm_table_contacts.add(name)
-            if self.cube_geom not in (first, second):
+            if first in self.cube_contact_geoms and second not in self.cube_contact_geoms:
+                other = second
+            elif second in self.cube_contact_geoms and first not in self.cube_contact_geoms:
+                other = first
+            else:
                 continue
-            other = second if first == self.cube_geom else first
             name = self.model.geom(other).name
             cube_contact_geoms.add(name)
             label = self.tip_geoms.get(other, name)
