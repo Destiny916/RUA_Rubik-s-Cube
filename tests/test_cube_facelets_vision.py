@@ -601,3 +601,20 @@ def test_needs_reorient_confidence_clamps_multiview_detection_count(monkeypatch)
     assert len(result.visible_faces) == 1
     assert result.visible_faces[0].confidence == 1.0
     assert 0.0 <= result.visible_faces[0].confidence <= 1.0
+
+
+@pytest.mark.parametrize("neighbor_depth, expected", [(0.25, "U"), (0.23, None)])
+def test_depth_checked_sticker_neighborhood_can_read_around_center_occlusion(neighbor_depth, expected):
+    group = _plane_group("U", (0.0, 0.0, 1.0), (0.0, 0.0, 0.0))
+    center = group.face_center_world
+    rgb = np.zeros((240, 240, 3), dtype=np.uint8)
+    depth = np.full((240, 240), 0.25)
+    rgb[119:122, 119:122] = (255, 150, 0)
+    depth[119:122, 119:122] = 0.23
+    rgb[119:122, 122:124] = 240
+    depth[119:122, 122:124] = neighbor_depth
+    camera = center + np.array([0.0, 0.0, 0.25])
+    views = [(rgb, depth, math.pi / 2, camera, np.eye(3))]
+    decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
+
+    assert decoder._sample_color_at_world_point(center, group, views) == expected

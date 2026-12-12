@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import combinations
-from math import isfinite
+from math import ceil, isfinite
 
 import cv2
 import numpy as np
@@ -450,23 +450,76 @@ class RGBDFaceletDecoder:
                     continue
 
             rgb_patch = rgb[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
-            hue, saturation, value = cv2.split(cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV))
-            masks = {
-                "red": (((hue < 8) | (hue > 172)) & (saturation > 85) & (value > 35)),
-                "orange": ((hue >= 8) & (hue < 23) & (saturation > 100) & (value > 35)),
-                "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
-                "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
-                "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
-                "white": ((saturation < 55) & (value > 135)),
-            }
-            for color_name, mask in masks.items():
+            for color_name, mask in _sticker_color_masks(rgb_patch).items():
                 best_counts[color_name] = max(best_counts.get(color_name, 0), int((mask & on_face).sum()))
-        if not best_counts:
-            return None
-        sorted_counts = sorted(best_counts.items(), key=lambda item: item[1], reverse=True)
-        if sorted_counts[0][1] < 4 or (len(sorted_counts) > 1 and sorted_counts[0][1] == sorted_counts[1][1]):
-            return None
-        return self.color_to_face[sorted_counts[0][0]]
+        supported = sorted(
+            ((count, name) for name, count in best_counts.items() if count >= 4), reverse=True,
+        )
+        if supported:
+            if len(supported) > 1 and supported[0][0] == supported[1][0]:
+                return None
+            return self.color_to_face[supported[0][1]]
+        if self.max_face_plane_error_m is not None:
+            return self._sample_sticker_neighborhood(world_point, group, views, self.max_face_plane_error_m)
+        return None
+
+    def _sample_sticker_neighborhood(
+        self,
+        world_point: np.ndarray,
+        group: _PlaneGroup,
+        views: list[tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]],
+        plane_tolerance: float,
+    ) -> str | None:
+        # A gripper may cover the projected center while leaving part of the
+        # sticker visible. Sample within its grid cell and on the fitted face.
+        pitch = self.cube_size_m / 3
+        radii = pitch * np.array([0.164, 0.245, 0.327, 0.409])
+        candidates = set()
+        for rgb, depth, fovy, camera_position, camera_rotation in views:
+            if np.dot(group.normal_world, camera_position - world_point) <= 0:
+                continue
+            point_camera = camera_rotation.T @ (world_point - camera_position)
+            expected_depth = -float(point_camera[2])
+            if expected_depth <= 0:
+                continue
+            height, width = depth.shape
+            focal = (height / 2) / np.tan(fovy / 2)
+            x = round(width / 2 + focal * point_camera[0] / expected_depth)
+            y = round(height / 2 - focal * point_camera[1] / expected_depth)
+            half = max(4, ceil(focal * radii[-1] / expected_depth) + 2)
+            left, right = max(0, x - half), min(width, x + half + 1)
+            top, bottom = max(0, y - half), min(height, y + half + 1)
+            if left >= right or top >= bottom:
+                continue
+            patch = depth[top:bottom, left:right]
+            valid = np.isfinite(patch) & (patch > 0)
+            depth_m = np.where(valid, patch, 0.0)
+            rows, cols = np.mgrid[top:bottom, left:right]
+            points_camera = np.stack((
+                (cols - width / 2) * depth_m / focal,
+                (height / 2 - rows) * depth_m / focal,
+                -depth_m,
+            ), axis=-1)
+            points_world = camera_position + points_camera @ camera_rotation.T
+            on_face = valid & (
+                np.abs((points_world - group.face_center_world) @ group.normal_world) <= plane_tolerance
+            )
+            offsets = points_world - world_point
+            normal_offsets = offsets @ group.normal_world
+            distance = np.linalg.norm(offsets - normal_offsets[..., None] * group.normal_world, axis=-1)
+            colors = _sticker_color_masks(rgb[top:bottom, left:right])
+            for radius in radii:
+                nearby = on_face & (distance <= radius)
+                counts = [(name, np.count_nonzero(mask & nearby)) for name, mask in colors.items()]
+                present = [(name, count) for name, count in counts if count]
+                if len(present) > 1:
+                    break
+                if present and present[0][1] >= 4:
+                    candidates.add(present[0][0])
+                    break
+        if len(candidates) == 1:
+            return self.color_to_face[next(iter(candidates))]
+        return None
 
     def _find_stickers(
         self,
@@ -476,16 +529,7 @@ class RGBDFaceletDecoder:
         camera_position: np.ndarray,
         camera_rotation: np.ndarray,
     ) -> list[_Sticker]:
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        hue, saturation, value = cv2.split(hsv)
-        color_masks = {
-            "red": (((hue < 8) | (hue > 172)) & (saturation > 85) & (value > 35)),
-            "orange": ((hue >= 8) & (hue < 23) & (saturation > 100) & (value > 35)),
-            "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
-            "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
-            "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
-            "white": ((saturation < 55) & (value > 135)),
-        }
+        color_masks = _sticker_color_masks(rgb)
         focal = (rgb.shape[0] / 2) / np.tan(fovy_rad / 2)
         kernel = np.ones((2, 2), dtype=np.uint8)
         stickers = []
@@ -783,3 +827,16 @@ class RGBDFaceletDecoder:
             for group in groups
         )
         return FaceletVisionResult("needs_reorient", None, visible, None, None, reason)
+
+
+def _sticker_color_masks(rgb: np.ndarray) -> dict[str, np.ndarray]:
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    hue, saturation, value = cv2.split(hsv)
+    return {
+        "red": (((hue < 8) | (hue > 172)) & (saturation > 85) & (value > 35)),
+        "orange": ((hue >= 8) & (hue < 23) & (saturation > 100) & (value > 35)),
+        "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
+        "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
+        "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
+        "white": ((saturation < 55) & (value > 135)),
+    }

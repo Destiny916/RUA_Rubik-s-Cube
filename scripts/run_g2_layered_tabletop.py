@@ -275,7 +275,7 @@ class HeldCubeInspection(LowerLayerHandoff):
         roll, shift = (-65.0, (-0.02, -0.02, 0.04)) if self.motion else (-25.0, (0.0, -0.02, 0.04))
         first, restored, displacement, angle = self._inspect_view(
             data, command, move, initial_view, initial_view, roll, shift,
-            phase="inspection", travel=2.0,
+            phase="inspection", travel=2.0, sample_early=not self.motion,
         )
         combined = self._merge_view(initial_view["partial_facelets"], first)
         if self.tabletop_facelets is not None:
@@ -315,7 +315,7 @@ class HeldCubeInspection(LowerLayerHandoff):
 
     def _inspect_view(
         self, data, command, move, initial_view, reference, roll, shift, *,
-        phase, travel, right_camera_angles=None,
+        phase, travel, right_camera_angles=None, sample_early=False,
     ):
         model, pickup = self.model, self.pickup
         original = command.copy()
@@ -348,10 +348,19 @@ class HeldCubeInspection(LowerLayerHandoff):
                 proxy, tilted, view_center, right_camera_angles, 0.25,
             )
         move(f"{phase}_reorient", travel, tilted)
-        move(f"{phase}_reorient_hold", 0.6, tilted)
+        # Capture a second frame at the same commanded pose while contact
+        # settles. Its pixels may expose a sticker that the final frame loses.
+        early_facelets = None
+        sticker_decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
+        if sample_early:
+            move(f"{phase}_early_hold", 0.05, tilted)
+            with mujoco.Renderer(model, width=640, height=480) as renderer:
+                mujoco.mj_forward(model, data)
+                frames, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+                early_facelets = sticker_decoder.decode_multiview(frames).partial_facelets
+        move(f"{phase}_reorient_hold", 0.55 if sample_early else 0.6, tilted)
 
         decoder = RGBDFaceletDecoder()
-        sticker_decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
         with mujoco.Renderer(model, width=640, height=480) as renderer:
             def capture(camera_decoder=decoder):
                 mujoco.mj_forward(model, data)
@@ -402,7 +411,10 @@ class HeldCubeInspection(LowerLayerHandoff):
 
         if extra.partial_facelets is None:
             raise ValueError(extra.reason or "inspection_extra_view_unavailable")
-        return extra.partial_facelets, carry_view, displacement, angle
+        partial = extra.partial_facelets
+        if early_facelets is not None:
+            partial = self._merge_view(partial, early_facelets)
+        return partial, carry_view, displacement, angle
 
     @staticmethod
     def _merge_view(first, extra):
