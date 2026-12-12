@@ -12,11 +12,12 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from cube_facelets_vision import RGBDFaceletDecoder
 from rubik_state import validate_facelets
 from scripts.compare_g2_grasp_contact import GraspTrial, _target_pose, configure_gripper_dynamics
 from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, measure_facelets
 from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, _solve_wrist
-from scripts.run_mujoco_scenario import observe_tabletop
+from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
 
 
 LAYER_LOCK = "hold_layer_for_grasp"
@@ -54,10 +55,11 @@ class LowerLayerHandoff(HandoffTrial):
                 "body_link2_collision", "body_link3_collision", "body_link5_collision", "head_link3_collision"
             )
         }
-        shoulder = self.model.geom("arm_l_link1_collision").id
         mount = self.model.geom("body_link5_collision").id
+        shoulder_mounts = {(self.model.geom(f"arm_{side}_link1_collision").id, mount) for side in ("l", "r")}
         self.torso_pairs = tuple(
-            (arm, body) for arm in self.left_geoms for body in torso if (arm, body) != (shoulder, mount)
+            (arm, body) for arm in self.left_geoms | self.right_geoms for body in torso
+            if (arm, body) not in shoulder_mounts
         )
 
     def _plan_left_observation(self, proxy, offset):
@@ -90,6 +92,7 @@ class LowerLayerHandoff(HandoffTrial):
         )
         if not self._left_path_clear(proxy, data.qpos[self.left_qpos], grasp):
             raise ValueError("lower_layer_grasp_path_blocked")
+        self.observed_center = center
         return grasp
 
     def _contacts(self, data, collisions):
@@ -111,6 +114,58 @@ class LowerLayerHandoff(HandoffTrial):
                 self.model.geom_friction[tip, 1] = 0.015
         return super().run(data, command, on_left_hold=self._unlock_layer)
 
+    def _read_unlocked_cube(self, data, command, advance) -> dict:
+        model = self.model
+        pickup = self.pickup
+        wrist = pickup.base
+        camera = model.camera("wrist_right_rgbd").id
+        mujoco.mj_forward(model, data)
+        current_rotation = data.xmat[wrist].reshape(3, 3)
+        camera_offset = current_rotation.T @ (data.cam_xpos[camera] - data.xpos[wrist])
+        camera_in_wrist = current_rotation.T @ data.cam_xmat[camera].reshape(3, 3)
+
+        # View the supported cube from above and to the robot's right,
+        # using the center last measured before the transfer.
+        yaw, elevation = np.deg2rad((-120.0, 60.0))
+        from_cube = np.array([np.cos(yaw) * np.cos(elevation), np.sin(yaw) * np.cos(elevation), np.sin(elevation)])
+        look = -from_cube
+        across = np.cross(look, (0.0, 0.0, 1.0))
+        across /= np.linalg.norm(across)
+        camera_rotation = np.column_stack((across, np.cross(across, look), -look))
+        wrist_rotation = camera_rotation @ camera_in_wrist.T
+        wrist_position = self.observed_center + 0.25 * from_cube - wrist_rotation @ camera_offset
+
+        proxy = copy(data)
+        pose = _solve_wrist(
+            model, proxy, pickup.arm_ids, wrist, wrist_position, wrist_rotation,
+            data.qpos[pickup.arm_qpos],
+        )
+        obstacles = pickup.cube_contact_geoms | self.left_geoms | {pickup.table_geom}
+        pairs = self.torso_pairs + tuple((arm, obstacle) for arm in self.right_geoms for obstacle in obstacles)
+        for angles in np.linspace(command[pickup.arm_qpos], pose, 22):
+            proxy.qpos[pickup.arm_qpos] = angles
+            mujoco.mj_kinematics(model, proxy)
+            if any(mujoco.mj_geomDistance(model, proxy, a, b, 0.06, None) < 0.002 for a, b in pairs):
+                raise ValueError("right_observation_path_blocked")
+
+        goal = command.copy()
+        goal[pickup.arm_qpos] = pose
+        for phase, duration in (("right_observation", 1.4), ("right_observation_hold", 0.3)):
+            evidence = advance(phase, duration, goal)
+            if evidence["left_only_samples"] != evidence["samples"]:
+                raise ValueError("left_support_lost_during_observation")
+        mujoco.mj_forward(model, data)
+        with mujoco.Renderer(model, width=640, height=480) as renderer:
+            views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+        observation = RGBDFaceletDecoder().decode_multiview(views)
+        if observation.cube_rotation_world is None or observation.partial_facelets is None:
+            raise ValueError(observation.reason or "unlocked_cube_pose_unavailable")
+        return {
+            "time_s": float(data.time), "center_world_m": observation.cube_center_world,
+            "rotation_world": observation.cube_rotation_world, "partial_facelets": observation.partial_facelets,
+            "visible_faces": [face.face_id for face in observation.visible_faces],
+        }
+
     def _unlock_layer(self, data, command, advance):
         model = self.model
         hinge = model.joint(HINGE_NAME)
@@ -128,6 +183,7 @@ class LowerLayerHandoff(HandoffTrial):
             "layer_unlocked": not bool(data.eq_active[lock]),
             "layer_angle_before_unlock_rad": angle_before,
             "layer_angle_after_hold_rad": angle_after,
+            "unlocked_wrist_observation": self._read_unlocked_cube(data, command, advance),
         }
 
 def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
