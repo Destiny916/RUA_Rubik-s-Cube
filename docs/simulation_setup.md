@@ -82,20 +82,32 @@ New-Item -ItemType Directory -Force $build | Out-Null
 - WSL 使用固定 wrist-camera mounts，在空中固定中心位置渲染 AgiBot G2 仿真模型的全部 24 种离散朝向。10 个朝向解出 partial facelets，离线并集为 53/54 格且没有观测分歧，包含五个完整面和 L 面的 8/9 格。将整个 L 面遮为未知后调用 `infer_missing_face`，得到唯一状态并精确匹配场景 scramble。`solve_facelets` 返回 22 步，回放结果为 solved。这是离线姿态扫描与后处理，未执行机器人运动、抓取或 runtime accumulation。
 - WSL MuJoCo 4.1.0 EGL G2 转换 smoke 加载 59 bodies、46 joints、32 actuators 和 102 个 G2 geometries，并能渲染左右腕部 RGB-D。完整 G2 stationary scene 渲染 640×480 RGB/depth 且报告 `stable_at_end: true`。seed 123 的 `motion_then_stop` 在 28 次 observation 后报告 `stable_at_end: true`。运行器保持机器人关节在初始姿态。
 - Fixture 从 MuJoCo body pose 导出状态面片用于仿真 oracle；这不是相机 observation。伺服达到目标角度前若超出步数上限，fixture 会尝试将 carrier 回零后重新锚定。回滚失败，或转动后的 cubie/贴纸/facelet 状态与预测值不一致时，标记 `requires_reset`，阻止继续动作和 canonical 状态查询，直到调用 `reset()`。
-- 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL 全量测试均为 253 passed，两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
+- 安装 `test`、`simulation` 和 `eva-transport` extras 后，Windows 与 WSL 全量测试均为 260 passed，两端各有两条既有的 `urdf2mjcf` Pydantic 弃用警告。
 
-## EVA G2 协议回环测试
+## Ominipicker 闭环扫角
+
+使用 `simulation` 环境，在项目根目录对转换后的 G2 MJCF 运行：
+
+```powershell
+.venv\Scripts\python.exe -m scripts.measure_g2_gripper "$build\G2.xml" --max-angle 0.785 --samples 158 --output "$build\gripper_sweep.json"
+```
+
+扫角固定内外指驱动为等幅反向角，各自只在角限内拟合两个影响球铰位置的从动角。终端关节保持零位。报告包含球铰端点残差、驱动/从动限位、径向可达范围，以及厂商内外指 `link4` 碰撞网格的带符号最短距离。负距离表示采样姿态中的网格重叠。结果适用于扫到的从动分支和终端角，使用运动学计算。
+
+Windows 与 WSL 对两只手、两个方向各扫 158 点，得到相同的端点残差和指尖距离。在原方向 `0.785 rad` 时，固定约束端点到自由连杆支点的径向距离为 58.17 mm，两段连杆可达上限约 34.00 mm，四个指链各剩 24.17 mm 的闭环残差。原方向零位的选定从动分支已有约 2.37 mm 指尖网格重叠。反向试算在 `0–0.535 rad` 的端点残差约 0.099 mm，但非零驱动超出厂商角限，扫到的指尖姿态存在网格重叠，且到 `0.550 rad` 时从动关节也触限。仿真开合模型仍需有效的几何与同步关系。
+
+## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
 
-`EVAZMQClient` 从观测端点读取 `left_arm`、`right_arm`、`head` 和 `body`，按 8、8、3、5 的顺序拼接关节位置。`top_head`、`hand_left` 与 `hand_right` 图像输出为 RGB。EVA G2 的 GDK 节点提供彩色图像，腕部深度需由其他来源提供。动作端点使用 ZMQ PUB，每次调用发送一个 `target="real"` 的关节位置目标。应用状态需根据后续观测确认。当前验证范围为 Windows 与 WSL 回环，EVA fake node、GDK 节点和 RUA 技能执行器的集成仍待验证。
+`EVAZMQClient` 从观测端点读取 `left_arm`、`right_arm`、`head` 和 `body`，按 8、8、3、5 的顺序拼接关节位置。`top_head`、`hand_left` 与 `hand_right` 图像输出为 RGB。EVA G2 的 GDK 节点提供彩色图像，腕部深度需由其他来源提供。动作端点使用 ZMQ PUB，每次调用发送一个 `target="real"` 的关节位置目标。应用状态需根据后续观测确认。Windows 与 WSL 的协议回环已通过。Windows 上还使用 Python 3.12.13、临时依赖和 import shim 启动固定版上游 EVA fake G2 子进程，验证收到 3 路 12×16 RGB 及 8/8/3/5 分组的 24 维关节数据，单次位置目标出现在后续观测中。该实验使用 fake node 的 direct 动力学模式。官方 Python 3.11 环境、GDK 节点和 RUA 技能执行器的联调仍待验证。
 
 ## 物理和感知限制
 
 项目转换脚本对 URDF 对称惯性张量执行本征分解，并将主轴方向合成惯性 origin 姿态，保持质心位置与 link 坐标系下的完整张量。原始 51 个 G2 link 张量在转换后均符合正定与物理转动惯量三角不等式，专项数值保真测试通过。专项测试还通过 `_normalize_urdf` 完整入口验证非对角张量保真及 COM 不变。该验证仍不构成夹爪力学精度或物理抓取可靠性验证。
 
-自定义闭环和 mimic equality 已写进转换结果，但尚未做夹爪开合误差、接触力、滑移、抓取保持、双臂碰撞或 90 度层转的动力学测试。RGB-D 相机外参以 G2 初始姿态和假设工位中心自动瞄准，仍须用腕部 RGB 相机实际标定值替换和复核。
+自定义闭环和 mimic equality 已写进转换结果，已完成运动学闭环扫角。此前接触试验只获得短暂或单侧接触，抓取保持、双臂碰撞和 90 度层转仍需通过动力学验收。RGB-D 相机外参以 G2 初始姿态和假设工位中心自动瞄准，仍须用腕部 RGB 相机实际标定值替换和复核。
 
-G2 桌面场景的机械臂关节保持初始姿态，场景魔方仍是单刚体，不能通过该场景的接触物理执行 `rotate_face`。独立 `LayeredCubeSimulator` 以世界锚定 fixture 实现伺服 hinge/carrier 层转，模拟 turn 完成后从 body pose 读回状态；它没有机器人、夹爪或相机，不能证明真实接触操作。Ominipicker 新增的 18 个逐 link convex 碰撞几何体已通过转换加载与结构测试，但上述桌面区域探测没有得到可用的张开进场、双指夹持组合，尚无抬升保持证据。视觉 tracker 输出可见贴纸簇参考点，它不等于魔方几何中心。静止许可检查该点速度和 RGB 外观变化，外观变化只是朝向运动 proxy，不是角速度估计。facelet decoder 和 mock runtime 已在模拟数据上验证部分 facelet 输出、合并与逐步逻辑状态核对，但真实相机颜色/外参泛化、手臂运动补偿、物理重定向后的观测融合和实体 runtime 相机读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。
+G2 桌面场景的机械臂关节保持初始姿态，场景魔方仍是单刚体，不能通过该场景的接触物理执行 `rotate_face`。独立 `LayeredCubeSimulator` 以世界锚定 fixture 实现伺服 hinge/carrier 层转，模拟 turn 完成后从 body pose 读回状态；它没有机器人、夹爪或相机，不能证明真实接触操作。Ominipicker 新增的 18 个逐 link convex 碰撞几何体已通过转换加载与结构测试，但上述桌面区域探测没有得到可用的张开进场、双指夹持组合，尚无抬升保持证据。早期 `StableCubeTracker` 以贴纸簇参考点和外观变化监测运动。RUA 的 `RGBDCubePoseTracker` 则以标定双腕 RGB-D 拟合魔方中心与朝向，并从相邻有效帧估计线速度、角速度和连续静止时长。facelet decoder 和 mock runtime 已在模拟数据上验证部分 facelet 输出、合并与逐步逻辑状态核对，但真实相机颜色/外参泛化、手臂运动补偿、物理重定向后的观测融合和实体 runtime 相机读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。
 
 `rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 夹爪基座穿透；更换逐 link convex 碰撞网格后的桌面扫描仍无有效 pinch pose，探测候选出现约 38–41 mm 基座穿透。位置型 DLS 探测不是可达性证书，且没有闭合抬升保持测试。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。惯性专项测试直接运行 `_normalize_urdf`，确认非对角 URDF 张量在 URDF 规范化后保持 link 系张量不变、COM 位置不变，并输出主轴对角张量。
