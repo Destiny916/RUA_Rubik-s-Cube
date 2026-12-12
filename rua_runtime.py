@@ -113,6 +113,7 @@ class CubeTaskRuntime:
         task_id: str,
         objective: str,
         scenario_mode: str,
+        initial_facelets: str | None = None,
         minimum_stable_duration_s: float = 0.8,
         minimum_target_confidence: float = 0.25,
         maximum_linear_speed_m_s: float = 0.01,
@@ -128,6 +129,7 @@ class CubeTaskRuntime:
             raise ValueError("maximum_linear_speed_m_s must be positive and finite")
         if not math.isfinite(maximum_angular_speed_rad_s) or maximum_angular_speed_rad_s <= 0:
             raise ValueError("maximum_angular_speed_rad_s must be positive and finite")
+        self._supplied_solution = solve_facelets(initial_facelets) if initial_facelets is not None else None
         self.planner = planner
         self.executor = executor
         self.task_id = task_id
@@ -460,6 +462,11 @@ class CubeTaskRuntime:
             self._latest_observation["cube_held"] = True
             self._latest_observation["held_target_id"] = self._stable_target_id
             self.phase = RuntimePhase.OBSERVE
+            if self._supplied_solution is not None:
+                solution = self._supplied_solution
+                self._supplied_solution = None
+                self._set_solution(solution.input_facelets, solution.moves)
+                self._facelet_status = "supplied_state_accepted"
         elif command.skill == "regrasp":
             if (
                 self._stable_target_id is None
@@ -577,8 +584,11 @@ class CubeTaskRuntime:
             self._reset_observation_and_solution()
             self.phase = RuntimePhase.REORIENT
             return
+        self._set_solution(facelets, solution.moves)
+
+    def _set_solution(self, facelets: str, moves: tuple[str, ...]) -> None:
         self._inferred_facelets = facelets
-        self._remaining_moves = list(solution.moves)
+        self._remaining_moves = list(moves)
         self.phase = RuntimePhase.ROTATE if self._remaining_moves else RuntimePhase.RELEASE
 
     def _enter_recovery(self, message: str) -> None:

@@ -61,7 +61,7 @@
 魔方的物理目标位姿与 54 格贴纸状态分开表示。
 
 - **物理目标信息是必需的**，包含魔方在桌面坐标系的位置、朝向、速度和跟踪置信度。无论用户是否提供魔方颜色状态，机器人都必须通过视觉确认抓取位置和静止状态。
-- **魔方贴纸状态是可选输入**。用户可直接提供合法的标准 3×3 `54 facelets` 状态，解析器校验后跳过相机读取贴纸的步骤。
+- **魔方贴纸状态是可选输入**。调用方可以用 `CubeTaskRuntime(initial_facelets=...)` 提供标准 3×3 的 54 格 URFDLB 状态。初始化时校验合法性并求解，确认抓到同一静止目标后才使用该状态。每个转面仍需用新 RGB-D 面片验证。恢复或重抓之后重新读面。
 - 若求解任务没有外部状态，目标架构允许请求 `inspect_cube_state`。`cube_facelets_vision.py` 输出 canonical partial facelet 串。`rua_runtime.py` 按 canonical facelet index 合并 partial result，并仅在五面完整、第六面完全未知时调用 `rubik_partial.py`。离线姿态扫描仍是手动后处理，没有调用该 runtime 累积流程。
 - 视觉结果为 `needs_reorient`、面方向有歧义或五面补全无唯一解时，mock runtime 安排 `reorient_cube` 后请求新 observation，不让 LLM 补猜颜色。实际相机采集、相机运动补偿、重定向后的 canonical 坐标更新和重拍执行尚待接入。
 

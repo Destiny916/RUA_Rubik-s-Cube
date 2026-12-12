@@ -5,6 +5,7 @@ import pytest
 from rubik_solver import Cube
 
 from cube_facelets_vision import FaceletVisionResult
+from cube_kinematics import KinematicCube
 from rua_planner import PlannerContext, SkillCommand
 from rua_runtime import (
     CubeTaskRuntime,
@@ -1079,3 +1080,51 @@ def test_runtime_rejects_conflicts_from_same_result_without_overwrite():
     assert runtime.phase is RuntimePhase.RECOVERY
     assert runtime.accumulated_facelets == "?" * 54
 
+
+
+def test_supplied_legal_state_skips_inspection_after_grasp_and_verifies_turn():
+    facelets = KinematicCube.solved().apply_move("U'").facelets
+    solution = solve_facelets(facelets)
+    commands = [
+        _response("track_cube_until_stable", {"scenario_mode": "stationary_random"}),
+        _response("grasp_and_stabilize_cube"),
+    ]
+    results = [
+        _ok("target_reported", target_report=_stable_target_report()),
+        _ok("cube_held_stable", held=True, held_target_id="cube-1"),
+    ]
+    expected = KinematicCube.from_facelets(facelets)
+    for move in solution.moves:
+        commands.append(_response("rotate_face", {"face": move[0], "quarter_turns": _turns(move)}))
+        expected.apply_move(move)
+        results.append(_ok("move_applied", completed_move=move, facelet_observation=_vision(expected.facelets)))
+    planner = ResponseQueuePlanner(commands)
+    executor = MockSkillExecutor(results)
+    runtime = CubeTaskRuntime(
+        planner=planner, executor=executor, task_id=planner.task_id, objective="solve_cube",
+        scenario_mode="stationary_random", initial_facelets=facelets,
+    )
+
+    assert runtime.step().phase_after is RuntimePhase.GRASP
+    assert runtime.inferred_facelets is None
+    assert runtime.step().phase_after is RuntimePhase.ROTATE
+    assert runtime.facelet_status == "supplied_state_accepted"
+    assert runtime.accumulated_facelets == "?" * 54
+    for move in solution.moves:
+        step = runtime.step()
+        assert step.expected_cube_move == move
+        assert step.facelet_status == "post_turn_observation_verified"
+    assert runtime.phase is RuntimePhase.RELEASE
+    assert runtime.inferred_facelets == SOLVED_FACELETS
+    assert [command.skill for command in executor.commands] == [
+        "track_cube_until_stable", "grasp_and_stabilize_cube", *(["rotate_face"] * len(solution.moves)),
+    ]
+
+
+def test_runtime_rejects_illegal_supplied_state_before_planning():
+    with pytest.raises(ValueError, match="legal fixed-center URFDLB"):
+        CubeTaskRuntime(
+            planner=ResponseQueuePlanner([]), executor=MockSkillExecutor([]),
+            task_id="invalid-input", objective="solve_cube", scenario_mode="stationary_random",
+            initial_facelets="U" * 54,
+        )
