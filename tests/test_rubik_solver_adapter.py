@@ -2,7 +2,7 @@ import pytest
 from rubik_solver import Cube, init_solver
 
 from rubik_solver_adapter import solve_facelets
-from rubik_state import SOLVED_FACELETS, prepare_scramble
+from rubik_state import FACES, SOLVED_FACELETS, prepare_scramble
 
 
 def test_solved_cube_returns_no_moves():
@@ -13,11 +13,14 @@ def test_solved_cube_returns_no_moves():
     assert solution.solved_facelets == SOLVED_FACELETS
 
 
-def test_one_move_cube_is_solved_by_replay():
+@pytest.mark.parametrize("face", FACES)
+@pytest.mark.parametrize(("scramble_suffix", "inverse_suffix"), [("", "'"), ("'", ""), ("2", "2")])
+def test_one_move_cube_uses_its_inverse(face, scramble_suffix, inverse_suffix):
     init_solver()
-    cube = Cube().move("R")
+    cube = Cube().move(face + scramble_suffix)
 
     solution = solve_facelets(cube.as_string())
+    assert solution.moves == (face + inverse_suffix,)
 
     replayed_cube = Cube.from_string(solution.input_facelets)
     replayed_cube.move(" ".join(solution.moves))

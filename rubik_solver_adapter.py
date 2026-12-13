@@ -1,8 +1,18 @@
 from dataclasses import dataclass
+from functools import cache
 
 from rubik_solver import Cube, init_solver, solve
 
-from rubik_state import SOLVED_FACELETS, validate_facelets
+from rubik_state import FACES, SOLVED_FACELETS, validate_facelets
+
+
+@cache
+def _one_move_solutions() -> dict[str, tuple[str, ...]]:
+    return {
+        Cube().move(face + scramble_suffix).as_string(): (face + solve_suffix,)
+        for face in FACES
+        for scramble_suffix, solve_suffix in (("", "'"), ("'", ""), ("2", "2"))
+    }
 
 
 @dataclass(frozen=True)
@@ -22,8 +32,15 @@ def solve_facelets(facelets: str) -> CubeSolution:
             moves=(),
             solved_facelets=SOLVED_FACELETS,
         )
-
     init_solver()
+    direct = _one_move_solutions().get(facelets)
+    if direct is not None:
+        return CubeSolution(
+            input_facelets=facelets,
+            moves=direct,
+            solved_facelets=SOLVED_FACELETS,
+        )
+
     cube = Cube.from_string(facelets)
     solution_text = solve(cube)
     moves = tuple(solution_text.split())

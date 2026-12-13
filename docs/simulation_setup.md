@@ -307,6 +307,8 @@ $facelets = "BDRRUUUFDLRUURURRULLFLFLBUFRBDDDBLFLDDBRLBBLUFBRFBFFDD"
 
 运动后停止 seed 123 的原打乱仍通过 `--turn-u` 回归。换用上述状态生成运动场景时，左腕在预抓取位置无法从当前相机视角解出两个已定向的面，交接停止。静止场景若先执行完整持件补拍，之后的转面轨迹也仍需调试。Windows 和 WSL 均通过 269 项 pytest。
 
+确定性求解器对单次面转打乱直接返回对应的逆转。测试覆盖六面各三个转法，Windows 与 WSL 各通过 286 项 pytest。将 `U'` 作为单次打乱生成静止 seed 41 后，求解器只输出 `U`。两个主机上默认低位交接视角都缺少第二个可定向的面，试验停在左手交接前。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
