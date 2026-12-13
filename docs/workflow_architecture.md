@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**状态：** 实施中。Windows 与 WSL 均已验证静止和运动后停止的 G2 双臂接触转面试验。完整求解仍需要把视觉状态、重抓、多面转动与 RUA 技能调度接在同一个运行过程中。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
+**当前状态**。Windows 与 WSL 均已接通 G2 MuJoCo 的腕部 RGB-D、追踪、抓取、五面推理和单技能调度。静止参考场景在 RUA 入口通过首步 U。动态参考场景在得到 B2 指令后停在技能执行前。D2 已在 WSL 准备工位验证。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
 
 ## 已验证能力与当前边界
 
@@ -23,10 +23,10 @@
 - `run_g2_layered_tabletop.py` 在同一 MuJoCo 运行中执行跟踪、抓取、交接及指定试验。静止 seed 41 在持件补拍并核对回位后读到 45 格，唯一补全 R 面，确定性求解器输出 22 步。运动后停止 seed 123 的持件读面覆盖 33 格，返回 `need_more_faces`。
 - `--turn-u` 已在两种参考场景验证双臂接触驱动的 U。静止 seed 41 还通过了 `--initial-facelets` 的来参状态核对和转后放置。装载场景时可指定任一面为被动转层，双臂执行轨迹目前验证到 U。
 - 静止 seed 41 的 `--turn-u2 --place-after-turn` 在同一仿真状态连续执行两个 U。右手松爪退回观察位，第二次依照新腕部 RGB-D 重算接近姿态。两次转后均通过视觉复核，随后放回桌面。夹持恢复和切换到其他面的连续解法仍待验证。
-- `--turn-from-vision` 在静止 seed 41 从腕部读数生成解法并执行首步 U，两端通过转后核验与可选的放置。运动 seed 123 暂停在补齐读面前。当前入口直接使用确定性求解器选择首步，LLM 调度仍由 RUA runtime 单独验证。
+- `--turn-from-vision` 在静止 seed 41 从腕部读数生成解法并执行首步 U，两端通过转后核验与可选的放置。`scripts.run_g2_rua_runtime` 在动态 seed 123 合并时序与持件读数到 52 格，完整读取五面并唯一补全 L 面。
 - 当前机器尚未接入实体 G2 控制器及腕部深度流，也未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。EVA 模拟传输回环与脚本化技能调度已有自动测试。
 
-下文的请求/结果循环、技能清单和状态机描述完整目标架构。`rua_runtime.py` 提供从 mock stable-track/grasp gate 到 solver move/release 的单技能状态协调，尚未连接真实 RGB-D acquisition、相机标定/运动补偿、G2 低层运动或物理抓取 executor。
+下文的请求、结果循环与技能清单描述目标架构。`scripts.run_g2_rua_runtime` 已绑定 MuJoCo 执行器，在线 GPT 调度、完整跨面求解和实体 G2 接入待验。
 
 ## 场景和启动模式
 
@@ -50,8 +50,8 @@
 1. 从已标定的 G2 相机流获取 RGB，具备深度时同步读取 RGB-D。
 2. `cube_vision.py` 检测颜色贴纸簇并跟踪可见表面参考点。`cube_facelets_vision.py` 从同步 RGB-D 点云拟合可见面和 3×3 网格，用唯一且两两一致的中心候选确定 face ID，再把格子方向规范化到 URFDLB。并列中心候选返回 `needs_reorient`。实体相机色彩/深度标定和完整角速度估计仍待实现。
 3. 补偿腕部相机运动。应使用机器人关节反馈和相机外参，把相机运动造成的图像位移与魔方在桌面上的实际运动区分开。
-4. 未来 runtime 应生成 `CubeTargetReport`，至少包含目标 ID、世界系位姿、线速度、角速度、检测置信度、观测时间戳和图像引用。当前 tracker 只提供可见贴纸簇的表面参考点和基于其平移速度/RGB 外观变化的稳定性 proxy，不输出完整位姿或角速度报告。
-5. 目标架构中的静止许可要求目标置信度满足阈值，平移速度、角速度和位姿变化在连续新帧及规定观察时长内低于配置阈值。当前实现未估计完整角速度，RGB 外观变化只是朝向变化 proxy。重复同一帧不应增加稳定计数。
+4. 仿真的 `RGBDCubePoseTracker` 用标定双腕 RGB-D 估计世界系位姿，以相邻帧的位姿差估计线速度和角速度，并记录目标 ID、置信度、时间戳和图像引用。
+5. 静止许可检查置信度、线速度、角速度和连续新帧的稳定时长。重复帧不计入稳定时长。
 6. 目标丢失、速度超限、位姿跳变或落在工作空间外时，清除稳定计数并返回跟踪。静止许可重新成立后，才可进入预抓取与抓取。
 
 运动停止门限、持续时间、有效帧数和位姿方差需要根据目标相机、模拟帧率、噪声与魔方尺寸标定。上述参数是场景配置，不由 LLM 根据文字临时生成。
@@ -64,7 +64,7 @@
 
 - **物理目标信息是必需的**，包含魔方在桌面坐标系的位置、朝向、速度和跟踪置信度。无论用户是否提供魔方颜色状态，机器人都必须通过视觉确认抓取位置和静止状态。
 - **魔方贴纸状态是可选输入**。调用方可以用 `CubeTaskRuntime(initial_facelets=...)` 提供标准 3×3 的 54 格 URFDLB 状态。初始化时校验合法性并求解，确认抓到同一静止目标后才使用该状态。每个转面仍需用新 RGB-D 面片验证。恢复或重抓之后重新读面。
-- 若求解任务没有外部状态，目标架构允许请求 `inspect_cube_state`。`cube_facelets_vision.py` 输出 canonical partial facelet 串。`rua_runtime.py` 按 canonical facelet index 合并 partial result，并仅在五面完整、第六面完全未知时调用 `rubik_partial.py`。离线姿态扫描仍是手动后处理，没有调用该 runtime 累积流程。
+- 求解任务没有外部状态时，调度器可请求 `inspect_cube_state`。`cube_facelets_vision.py` 输出 canonical partial facelet 串。`rua_runtime.py` 按 canonical facelet index 合并读数，五面完整时调用 `rubik_partial.py`，只接受与第六面已有读数一致的唯一合法补全。
 - 视觉结果为 `needs_reorient`、面方向有歧义或五面补全无唯一解时，mock runtime 安排 `reorient_cube` 后请求新 observation，不让 LLM 补猜颜色。实际相机采集、相机运动补偿、重定向后的 canonical 坐标更新和重拍执行尚待接入。
 
 图像可以和结构化观察结果一起提供给 LLM。目标检测、位姿估计、静止许可和魔方状态合法性都必须有可验证的程序化结果，不能只依赖图像文本描述。

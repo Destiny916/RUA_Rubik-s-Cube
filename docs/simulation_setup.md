@@ -387,6 +387,8 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 
 运动 seed 123 的左手 B-up 分段搬运在第二段丢失双指支撑，96 个朝上放置候选均未通过路径检查，直接侧向转动未找到可达的右腕轨迹。没有执行 B 面转动。
 
+`scripts/g2_d_face_turn.py` 的 `run_d2` 接收已切换到 D 面、处于准备工位的实时仿真。在 WSL 上设置 `RUA_G2_D2_TEST_ASSETS` 为包含 `d_placed_scene_wsl.xml`、它所引用的模型资产和 `d_workcell_wsl.npz` 的实验目录后，可运行 `python -m pytest -q tests/test_g2_d_face_turn.py`。控制器在同一实例中通过两次接触转面，累计 −3.143294 rad，左手双指支撑 37,650/37,650，转动期间右手双指接触 5,600/5,600。两次转后各有 18 格新 RGB-D 唯一确认 D。最后双手仍持件。带准备工位测试的 WSL 全套通过 324 项。Windows 通过 323 项，跳过该工位测试。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
