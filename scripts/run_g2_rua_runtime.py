@@ -14,14 +14,19 @@ import mujoco
 from cube_facelets_vision import FaceletVisionResult, RGBDFaceletDecoder
 from rua_planner import SkillPlanner
 from rua_runtime import CubeTaskRuntime, RuntimePhase
-from rubik_state import validate_facelets
+from rubik_state import SOLVED_FACELETS, validate_facelets
 from scripts.compare_g2_grasp_contact import GraspTrial, _target_pose
 from scripts.g2_tabletop_skills import G2TabletopSkills, TurnEvidence, WristFacelets
 from scripts.run_g2_contact_turn import measure_facelets
 from scripts.run_g2_layered_tabletop import (
     HeldCubeInspection,
     INSPECTED_TURN_LEFT_HOLD_RAD,
+    LowerLayerHandoff,
+    MOTION_TURN_CENTER_M,
+    TURN_CENTER_M,
+    TURN_LEFT_HOLD_RAD,
     VisualTabletopTurn,
+    _check_supplied_facelets,
     build_layered_tabletop,
 )
 from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
@@ -47,11 +52,13 @@ class RuntimeTabletopTurn(VisualTabletopTurn):
     """Keep inspection separate from the model-requested face turn."""
 
     def _read_unlocked_cube(self, data, command, advance):
+        if self.initial_facelets is not None and self.initial_facelets != SOLVED_FACELETS:
+            return LowerLayerHandoff._read_unlocked_cube(self, data, command, advance)
         return HeldCubeInspection._read_unlocked_cube(self, data, command, advance)
 
 
 class LiveG2Callbacks:
-    def __init__(self, model, data, manifest, pickup):
+    def __init__(self, model, data, manifest, pickup, *, initial_facelets=None):
         self.model, self.data = model, data
         self.manifest, self.pickup = manifest, pickup
         self.controller = None
@@ -60,6 +67,7 @@ class LiveG2Callbacks:
         self.runtime = None
         self.evidence = {}
         self.motion_facelets = None
+        self.initial_facelets = initial_facelets
 
     def track(self):
         captures = []
@@ -96,6 +104,7 @@ class LiveG2Callbacks:
             tabletop_facelets=tabletop.observation.partial_facelets,
             motion_facelets=self.motion_facelets,
         )
+        self.controller.initial_facelets = self.initial_facelets
         plan = self.pickup.plan(
             center, rotation, dynamic_arm=True, dynamic_tilt_rad=0.30 if motion else 0.25,
         )
@@ -143,15 +152,31 @@ class LiveG2Callbacks:
         if move != "U" or self.runtime is None or self.runtime.inferred_facelets is None:
             return TurnEvidence(move, False, None, "live_turn_capability_unavailable")
         before = self.runtime.inferred_facelets
-        observation = self._capture("pre-turn-alignment").observation
-        restored = self.controller._carry_observation(observation)
+        if self.initial_facelets is not None:
+            preparation = self.controller._unlock_layer(self.data, self.command, self.move)
+            self.evidence["supplied_turn_preparation"] = preparation
+            carry_pose = preparation["unlocked_wrist_observation"]
+            _check_supplied_facelets(before, carry_pose["partial_facelets"])
+            state_source = "supplied"
+            if self.controller.motion:
+                left_angles = self.controller._plan_turn_support(self.data, carry_pose)
+                center_hint = MOTION_TURN_CENTER_M
+            else:
+                left_angles = TURN_LEFT_HOLD_RAD
+                center_hint = TURN_CENTER_M
+        else:
+            observation = self._capture("pre-turn-alignment").observation
+            carry_pose = self.controller._carry_observation(observation)
+            left_angles = INSPECTED_TURN_LEFT_HOLD_RAD
+            center_hint = None
+            state_source = "wrist_rgbd"
         target = self.command.copy()
-        target[self.controller.left_qpos] = INSPECTED_TURN_LEFT_HOLD_RAD
-        self.controller._check_carry_path(self.data, self.command, target, restored)
+        target[self.controller.left_qpos] = left_angles
+        self.controller._check_carry_path(self.data, self.command, target, carry_pose)
         self.move("align_for_turn", 2.0, target, require_left=True)
         self.move("aligned_hold", 0.6, target, require_left=True)
         report = self.controller._execute_quarter_turn(
-            self.data, self.command, self.move, before, center_hint=None, state_source="wrist_rgbd",
+            self.data, self.command, self.move, before, center_hint=center_hint, state_source=state_source,
         )
         self.evidence["turn"] = report
         if not report["success"]:
@@ -165,6 +190,13 @@ class LiveG2Callbacks:
         return self._capture("reobserve")
 
     def place(self):
+        if self.runtime is None or self.runtime.inferred_facelets != SOLVED_FACELETS:
+            raise ValueError("release_requires_verified_solved_cube")
+        if self.runtime.facelet_status == "supplied_state_accepted":
+            self.inspect()
+            held_view = self.evidence["inspection"]["unlocked_wrist_observation"]["inspection"]
+            if held_view["resolved_facelets"] != SOLVED_FACELETS:
+                raise ValueError("release_requires_verified_solved_cube")
         report = self.controller._place_cube(self.data, self.command, self.move, None)
         self.evidence["placement"] = report
         return report
@@ -231,7 +263,9 @@ def _motion_facelet_consensus(captures):
     return report
 
 
-def run_runtime(scene: Path, *, planner=None, max_steps=20, scripted_planner=False):
+def run_runtime(
+    scene: Path, *, planner=None, max_steps=20, scripted_planner=False, initial_facelets: str | None = None,
+):
     """Keep one MjData and controller alive across sequential runtime steps.
 
     Current contact motion is calibrated for a single U. Other turns and
@@ -242,6 +276,8 @@ def run_runtime(scene: Path, *, planner=None, max_steps=20, scripted_planner=Fal
         raise ValueError("max_steps must be a positive integer")
     if planner is not None and scripted_planner:
         raise ValueError("provide either a planner or scripted_planner")
+    if initial_facelets is not None and not validate_facelets(initial_facelets):
+        raise ValueError("initial facelets must encode a legal fixed-center URFDLB state")
     planner_source = "provided"
     if planner is None:
         planner_source = "scripted_integration_check" if scripted_planner else "configured_planner"
@@ -249,6 +285,8 @@ def run_runtime(scene: Path, *, planner=None, max_steps=20, scripted_planner=Fal
     manifest = json.loads(scene.with_suffix(".json").read_text(encoding="utf-8"))
     if not validate_facelets(manifest["facelets_urfdlb"]):
         raise ValueError("the scene manifest must describe a legal cube")
+    if initial_facelets is not None and initial_facelets != manifest["facelets_urfdlb"]:
+        raise ValueError("initial facelets do not match the scene manifest")
     model = build_layered_tabletop(scene)
     pickup = GraspTrial(model)
     data = mujoco.MjData(model)
@@ -258,14 +296,14 @@ def run_runtime(scene: Path, *, planner=None, max_steps=20, scripted_planner=Fal
     if measure_facelets(model, data) != manifest["facelets_urfdlb"]:
         raise ValueError("cube sticker geometry does not match the manifest")
 
-    callbacks = LiveG2Callbacks(model, data, manifest, pickup)
+    callbacks = LiveG2Callbacks(model, data, manifest, pickup, initial_facelets=initial_facelets)
     skills = G2TabletopSkills(
         manifest["mode"], track=callbacks.track, grasp=callbacks.grasp, inspect=callbacks.inspect,
         turn=callbacks.turn, stop_and_reobserve=callbacks.reobserve, place=callbacks.place,
     )
     runtime = CubeTaskRuntime(
         planner=planner, executor=skills, task_id=f"g2-tabletop-{manifest['seed']}-{uuid4().hex[:8]}",
-        objective="solve_cube", scenario_mode=manifest["mode"],
+        objective="solve_cube", scenario_mode=manifest["mode"], initial_facelets=initial_facelets,
     )
     callbacks.runtime = runtime
     reason = "runtime_step_limit"
@@ -305,9 +343,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-steps", type=int, default=20)
     parser.add_argument("--scripted-planner", action="store_true", help="Use the explicit integration-check client.")
+    parser.add_argument(
+        "--initial-facelets",
+        help="Supply a legal URFDLB state matching the scene and checked against fresh wrist RGB-D.",
+    )
     args = parser.parse_args()
     try:
-        report = run_runtime(args.scene, max_steps=args.max_steps, scripted_planner=args.scripted_planner)
+        report = run_runtime(
+            args.scene, max_steps=args.max_steps, scripted_planner=args.scripted_planner,
+            initial_facelets=args.initial_facelets,
+        )
     except (EnvironmentError, ValueError, RuntimeError, OSError) as error:
         report = {
             "success": False,

@@ -3,10 +3,13 @@ import math
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
+from cube_kinematics import KinematicCube
 from rua_planner import SkillPlanner
+from rubik_state import SOLVED_FACELETS
 from scripts import run_g2_rua_runtime as entry
 
 
@@ -42,6 +45,50 @@ def test_invalid_runtime_options_do_not_initialize_motion(tmp_path):
         entry.run_runtime(scene, max_steps=0, scripted_planner=True)
     with pytest.raises(ValueError, match="either a planner or scripted_planner"):
         entry.run_runtime(scene, planner=object(), scripted_planner=True)
+
+
+@pytest.mark.parametrize(
+    ("facelets", "reason"),
+    [
+        ("U" * 54, "initial facelets must encode a legal fixed-center URFDLB state"),
+        (KinematicCube.solved().apply_move("U").facelets, "initial facelets do not match the scene manifest"),
+    ],
+)
+def test_cli_rejects_invalid_initial_state_before_building_scene(monkeypatch, tmp_path, facelets, reason):
+    scene = tmp_path / "scene.xml"
+    scene.with_suffix(".json").write_text(json.dumps({"facelets_urfdlb": SOLVED_FACELETS}), encoding="utf-8")
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(entry, "build_layered_tabletop", lambda *_: pytest.fail("scene built for invalid input"))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_g2_rua_runtime", str(scene), "--scripted-planner", "--initial-facelets", facelets, "--output", str(output)],
+    )
+
+    with pytest.raises(SystemExit) as exit_code:
+        entry.main()
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert exit_code.value.code == 1
+    assert report["status"] == "failed"
+    assert report["reason"] == reason
+    assert report["steps"] == []
+
+
+def test_supplied_solved_state_requires_visual_confirmation_before_release(monkeypatch):
+    callbacks = entry.LiveG2Callbacks(None, None, {}, None, initial_facelets=SOLVED_FACELETS)
+    callbacks.runtime = SimpleNamespace(
+        inferred_facelets=SOLVED_FACELETS, facelet_status="supplied_state_accepted",
+    )
+    callbacks.controller = SimpleNamespace(_place_cube=lambda *_: pytest.fail("cube placed without verified solution"))
+
+    def unconfirmed_inspection():
+        callbacks.evidence["inspection"] = {
+            "unlocked_wrist_observation": {"inspection": {"resolved_facelets": None}},
+        }
+
+    monkeypatch.setattr(callbacks, "inspect", unconfirmed_inspection)
+    with pytest.raises(ValueError, match="release_requires_verified_solved_cube"):
+        callbacks.place()
 
 
 def test_explicit_scripted_client_preserves_the_solver_move():
@@ -132,6 +179,41 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
             for phase in report["evidence"]["controller_phases"]
         )
         assert "turn" not in report["evidence"]
+
+
+def test_cli_executes_supplied_state_u_and_waits_before_d2(monkeypatch, tmp_path):
+    asset_dir = os.environ.get("RUA_G2_TEST_ASSETS")
+    if not asset_dir:
+        pytest.skip("set RUA_G2_TEST_ASSETS to run the machine-asset integration check")
+    asset_name = "scene.xml" if sys.platform == "win32" else "wsl-support-scene.xml"
+    scene = Path(asset_dir) / asset_name
+    facelets = json.loads(scene.with_suffix(".json").read_text(encoding="utf-8"))["facelets_urfdlb"]
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["run_g2_rua_runtime", str(scene), "--scripted-planner", "--initial-facelets", facelets, "--output", str(output)],
+    )
+
+    with pytest.raises(SystemExit) as exit_code:
+        entry.main()
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert exit_code.value.code == 2
+    assert report["status"] == "incomplete"
+    assert report["reason"] == "next_contact_turn_requires_controller_binding:D2"
+    assert report["held"]
+    assert report["remaining_moves"][0] == "D2"
+    assert [step["command"]["skill"] for step in report["steps"]] == [
+        "track_cube_until_stable", "grasp_and_stabilize_cube", "rotate_face",
+    ]
+    assert report["steps"][1]["facelet_status"] == "supplied_state_accepted"
+    assert report["steps"][2]["facelet_status"] == "post_turn_observation_verified"
+    turn = report["evidence"]["turn"]
+    assert turn["success"]
+    assert turn["pre_turn_state_source"] == "supplied"
+    assert any(color != "?" for color in turn["pre_turn_observed_facelets"])
+    assert turn["post_turn_vision"]["verified"]
+    assert "placement" not in report["evidence"]
 
 
 def test_wrong_model_skill_cannot_start_a_turn(monkeypatch):
