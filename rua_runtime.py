@@ -347,6 +347,17 @@ class CubeTaskRuntime:
 
         self._handoff_execution_observation(execution)
         if self._held and command.skill not in {"place_and_release_cube", "finish_task"}:
+            if (
+                command.skill == "rotate_face" and not execution.success
+                and execution.held is False and execution.held_target_id == self._held_target_id
+            ):
+                self._held = False
+                self._held_target_id = None
+                self._released = False
+                self._clear_stable_target()
+                self._latest_observation["held_target_id"] = None
+                self._enter_recovery(execution.error or "face turn lost the verified hold")
+                return self._record_step(phase_before, command, execution, expected_move, self._recovery_reason, started)
             if execution.held is False or (
                 execution.held is True and execution.held_target_id != self._held_target_id
             ) or (

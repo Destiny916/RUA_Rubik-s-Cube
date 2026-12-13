@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from cube_facelets_vision import FaceletVisionResult
@@ -102,8 +103,18 @@ def test_explicit_scripted_client_preserves_the_solver_move():
     assert json.loads(result) == {"skill": "rotate_face", "parameters": {"face": "D", "quarter_turns": 2}}
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(monkeypatch, success):
+@pytest.mark.parametrize(
+    ("success", "regrasp_error", "loads", "on_table", "hold_state"),
+    [
+        (True, None, [1, 1, 0, 0], False, None),
+        (False, None, [1, 1, 0, 0], False, "held"),
+        (False, "regrasp_tabletop_visual_pose_unavailable", [0, 0, 0, 0], True, "on_table"),
+        (False, "regrasp_lost_bilateral_support", [1, 0, 0, 0], False, "unverified"),
+    ],
+)
+def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(
+    monkeypatch, success, regrasp_error, loads, on_table, hold_state,
+):
     before = SOLVED_FACELETS
     expected = KinematicCube.from_facelets(before).apply_move("D2").facelets
 
@@ -122,12 +133,14 @@ def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(monkey
 
     controller = SimpleNamespace(
         _place_cube=lambda *_args, **_kwargs: {"success": True, "center_world_m": [0.7, -0.04, 0.75]},
+        _contacts=lambda *_args: (np.array(loads), on_table),
     )
     callbacks = entry.LiveG2Callbacks.__new__(entry.LiveG2Callbacks)
     callbacks.controller = controller
     callbacks.cube_layers = CubeLayers()
     callbacks.supported_moves = ("U", "D2")
     callbacks.runtime = SimpleNamespace(inferred_facelets=before)
+    callbacks.model = callbacks.cube_layers.model
     callbacks.data = callbacks.cube_layers.data
     callbacks.command = object()
     callbacks.move = lambda *_args, **_kwargs: None
@@ -141,10 +154,13 @@ def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(monkey
         FaceletVisionResult("partial_faces", expected, (), None, None, None), "fresh-d2-view",
     )
 
-    monkeypatch.setattr(
-        entry, "prepare_d_turn",
-        lambda *_args, **_kwargs: {"success": True, "final_visual": {"center_world_m": [0.7, -0.04, 0.8]}},
-    )
+    def prepare(*_args, **_kwargs):
+        if regrasp_error:
+            raise ValueError(regrasp_error)
+        return {"success": True, "final_visual": {"center_world_m": [0.7, -0.04, 0.8]}}
+
+    monkeypatch.setattr(entry, "prepare_d_turn", prepare)
+    monkeypatch.setattr(entry.mujoco, "mj_forward", lambda model, data: None)
     monkeypatch.setattr(
         entry, "run_d2",
         lambda *_args, **_kwargs: {
@@ -162,14 +178,19 @@ def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(monkey
     assert evidence.success is success
     assert callbacks.cube_layers.active_face == "D"
     assert callbacks.controller.cube_layers is callbacks.cube_layers
-    assert callbacks.evidence["D2_setup"]["d2"]["success"] is success
+    setup = callbacks.evidence["D2_setup"]
+    assert setup["success"] is success
     if success:
+        assert setup["d2"]["success"]
         assert evidence.move == "D2"
         assert evidence.wrist.observation_ref.startswith("g2-post-D2-")
         assert callbacks.turns["D2"] is evidence
     else:
         assert evidence.wrist is None
-        assert evidence.reason == "first_D_spin_lost_right_bilateral_support"
+        assert evidence.reason == (regrasp_error or "first_D_spin_lost_right_bilateral_support")
+        assert evidence.held is (hold_state == "held")
+        assert setup["hold_state"] == hold_state
+        assert setup["reason"] == evidence.reason
         assert "D2" not in callbacks.turns
 
 
@@ -213,7 +234,6 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
     report = entry.run_runtime(Path(asset_dir) / asset_name, scripted_planner=True)
     skills = [step["command"]["skill"] for step in report["steps"]]
     assert skills[:3] == ["track_cube_until_stable", "grasp_and_stabilize_cube", "inspect_cube_state"]
-    assert report["held"]
     assert not report["success"]
     if scene_name == "scene.xml":
         assert skills == [*skills[:3], "rotate_face", "rotate_face"]
@@ -226,6 +246,7 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         assert report["steps"][4]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
         d2 = report["evidence"]["D2_setup"]
         if d2["success"]:
+            assert report["held"]
             assert report["facelet_status"] == "post_turn_observation_verified"
             assert report["remaining_moves"][0] == "R2"
             assert d2["d2"]["post_turn_vision"]["verified"]
@@ -233,8 +254,9 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
             assert report["status"] == "failed"
             assert report["phase"] == "REOBSERVE_AFTER_ERROR"
             assert report["remaining_moves"][0] == "D2"
-            assert not d2["success"]
+            assert report["held"] is (d2["hold_state"] == "held")
     else:
+        assert report["held"]
         assert report["status"] == "incomplete"
         assert skills == skills[:3]
         assert report["phase"] == "ROTATE_FACE"
@@ -282,7 +304,6 @@ def test_cli_executes_supplied_state_u_then_attempts_the_next_supported_d2(monke
 
     report = json.loads(output.read_text(encoding="utf-8"))
     assert exit_code.value.code == (2 if report["evidence"]["D2_setup"]["success"] else 1)
-    assert report["held"]
     assert [step["command"]["skill"] for step in report["steps"]] == [
         "track_cube_until_stable", "grasp_and_stabilize_cube", "rotate_face", "rotate_face",
     ]
@@ -295,11 +316,13 @@ def test_cli_executes_supplied_state_u_then_attempts_the_next_supported_d2(monke
     assert turn["post_turn_vision"]["verified"]
     assert report["steps"][3]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
     if report["evidence"]["D2_setup"]["success"]:
+        assert report["held"]
         assert report["remaining_moves"][0] == "R2"
         assert report["evidence"]["D2_setup"]["d2"]["post_turn_vision"]["verified"]
     else:
         assert report["remaining_moves"][0] == "D2"
         assert report["status"] == "failed"
+        assert report["held"] is (report["evidence"]["D2_setup"]["hold_state"] == "held")
     assert "placement" not in report["evidence"]
 
 

@@ -24,6 +24,7 @@ from scripts.g2_d_face_turn import run_d2
 from scripts.g2_d_regrasp import prepare_d_turn
 from scripts.g2_tabletop_skills import G2TabletopSkills, TurnEvidence, WristFacelets
 from scripts.run_g2_contact_turn import measure_facelets
+from scripts.run_g2_handoff import MIN_CONTACT_N
 from scripts.run_g2_layered_tabletop import (
     HeldCubeInspection,
     INSPECTED_TURN_LEFT_HOLD_RAD,
@@ -258,13 +259,14 @@ class LiveG2Callbacks:
             )
             if not setup["d2"]["success"]:
                 setup["failed_stage"] = setup["d2"].get("stage")
-                return TurnEvidence("D2", False, None, setup["d2"]["reason"] or "D2_contact_turn_failed")
+                return self._failed_d2(setup, setup["d2"]["reason"] or "D2_contact_turn_failed")
 
             vision = setup["d2"].get("post_turn_vision", {})
             partial = vision.get("partial_facelets")
             expected = KinematicCube.from_facelets(before).apply_move("D2").facelets
             if not vision.get("verified") or setup["d2"].get("expected_facelets") != expected:
-                return TurnEvidence("D2", False, None, "D2_post_turn_verification_failed")
+                setup["failed_stage"] = setup["stage"]
+                return self._failed_d2(setup, "D2_post_turn_verification_failed")
             wrist = WristFacelets(
                 FaceletVisionResult(
                     vision.get("status", "invalid"), partial, (),
@@ -279,9 +281,22 @@ class LiveG2Callbacks:
             self.turns["D2"] = result
             return result
         except (ValueError, RuntimeError) as error:
-            setup["reason"] = str(error)
             setup["failed_stage"] = setup["stage"]
-            return TurnEvidence("D2", False, None, str(error))
+            return self._failed_d2(setup, str(error))
+
+    def _failed_d2(self, setup, reason):
+        # A failed placement or regrasp can leave the cube on the table.
+        mujoco.mj_forward(self.model, self.data)
+        loads, on_table = self.controller._contacts(self.data, set())
+        held = bool(not on_table and (np.all(loads[:2] > MIN_CONTACT_N) or np.all(loads[2:] > MIN_CONTACT_N)))
+        if held:
+            hold_state = "held"
+        elif on_table and np.all(loads <= MIN_CONTACT_N):
+            hold_state = "on_table"
+        else:
+            hold_state = "unverified"
+        setup.update(reason=reason, hold_state=hold_state)
+        return TurnEvidence("D2", False, None, reason, held=held)
 
     def _align_d_workcell(self, before, visual_pose):
         controller = self.controller

@@ -5,7 +5,7 @@ import pytest
 
 from cube_facelets_vision import FaceletVisionResult
 from cube_kinematics import KinematicCube
-from rua_planner import SkillPlanner
+from rua_planner import SkillCommand, SkillPlanner
 from rua_runtime import CubeTaskRuntime, RuntimePhase
 from scripts.g2_tabletop_skills import G2TabletopSkills, TurnEvidence, WristFacelets
 
@@ -80,11 +80,11 @@ class ScriptedController:
         return self.placement
 
 
-def _runtime(controller, *commands):
+def _runtime(controller, *commands, supported_moves=("U",)):
     client = ScriptedChatClient(commands)
     skills = G2TabletopSkills(
         "stationary_random", track=controller.track, grasp=controller.grasp, inspect=controller.inspect,
-        turn=controller.turn, place=controller.place,
+        turn=controller.turn, place=controller.place, supported_moves=supported_moves,
     )
     runtime = CubeTaskRuntime(
         planner=SkillPlanner(client), executor=skills, task_id="tabletop-sim", objective="solve_cube",
@@ -115,6 +115,47 @@ def test_runtime_gates_each_callback_and_keeps_unexecuted_moves():
     assert unsupported.phase_after is RuntimePhase.RECOVERY
     assert runtime.remaining_moves[0] == "D2"
     assert controller.calls == ["track", ("grasp", "tracking-frame-12"), "inspect", ("turn", "U")]
+
+
+@pytest.mark.parametrize("held", [False, True, None])
+def test_failed_turn_updates_verified_hold_without_consuming_move(held):
+    class TurnFailure(ScriptedController):
+        def turn(self, move):
+            if move == "D2":
+                return TurnEvidence(move, False, None, "regrasp_failed", held=held)
+            return super().turn(move)
+
+    controller = TurnFailure()
+    turn_d2 = ("rotate_face", {"face": "D", "quarter_turns": 2})
+    runtime, client = _runtime(
+        controller, TRACK, GRASP, INSPECT, TURN_U, turn_d2, PLACE,
+        supported_moves=("U", "D2"),
+    )
+    for _ in range(4):
+        runtime.step()
+    pending_moves = runtime.remaining_moves
+
+    failed = runtime.step()
+
+    assert failed.error == "regrasp_failed"
+    assert failed.execution.held is held
+    assert failed.phase_after is RuntimePhase.RECOVERY
+    assert runtime.is_held is (held is not False)
+    assert runtime.remaining_moves == pending_moves
+    assert runtime.remaining_moves[0] == "D2"
+    assert runtime.step().phase_after is RuntimePhase.RECOVERY
+    context = client.contexts[-1]
+    assert context["available_skills"] == ["stop_and_reobserve"]
+    assert context["observation"]["cube_held"] is (held is not False)
+    assert context["observation"]["cube_released"] is False
+    assert "place" not in controller.calls
+    finished = runtime.executor.execute(SkillCommand("tabletop-sim", "finish_task", {}))
+    assert not finished.success
+    if held is False:
+        assert runtime.stable_target_id is None
+        assert context["observation"]["held_target_id"] is None
+        release = runtime.executor.execute(SkillCommand("tabletop-sim", *PLACE))
+        assert not release.success
 
 
 def test_planner_rejects_wrong_face_without_turning():

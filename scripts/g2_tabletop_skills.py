@@ -23,6 +23,7 @@ class TurnEvidence:
     success: bool
     wrist: WristFacelets | None
     reason: str | None = None
+    held: bool | None = None
 
 
 class G2TabletopSkills:
@@ -136,6 +137,15 @@ class G2TabletopSkills:
         if not isinstance(evidence, TurnEvidence):
             return _failed("contact_turn_evidence_unavailable")
         if not evidence.success:
+            if evidence.move == move and evidence.held is not None:
+                target_id = self._held_target_id
+                if evidence.held is False:
+                    self._held_target_id = None
+                    self._released = False
+                return SkillExecutionResult(
+                    False, "skill_failed", error=evidence.reason or "contact_turn_failed",
+                    held=evidence.held, held_target_id=target_id,
+                )
             return _failed(evidence.reason or "contact_turn_failed")
         if evidence.move != move:
             return _failed("contact_turn_did_not_match_command")
