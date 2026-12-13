@@ -381,6 +381,24 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 
 ## D 接触转动与 B 面可达性试验
 
+## RUA 入口中的 D2 尝试
+
+静止 seed 41 的 RUA 求解队列在 U 后以 D2 开头。正常运行入口现在把这一条 D2 命令连接到 D 面朝上放置、D 层选择、同一 `MjData` 的双臂重抓、持件工位对齐、右腕相机移位和 `run_d2`。每个准备和对齐阶段保留左手双指支撑、无碰撞、无桌面接触以及新 RGB-D 状态核对门控。D2 控制器在每个 quarter 稳定后读取铰链速度并用新 RGB-D 验证面片。任何阶段失败时执行器返回失败，runtime 不推进求解队列并进入重观测恢复。
+
+复现 WSL 正常入口可运行以下命令。
+
+```bash
+cd /mnt/c/Users/Administrator/.codex/worktrees/rua-rubiks-cube/RUA_Rubik-s-Cube
+PYTHONPATH=.:/mnt/e/workspace/src/LLM_VLA RUA_G2_TEST_ASSETS=/mnt/e/workspace/cache/rua-g2-build MUJOCO_GL=egl \
+  /root/.venvs/rua-rubiks-cube/bin/python -m scripts.run_g2_rua_runtime \
+  /mnt/e/workspace/cache/rua-g2-build/wsl-support-scene.xml --scripted-planner --max-steps 8 \
+  --output /mnt/e/workspace/cache/rua-g2-build/rua_d2_runtime_wsl_camera.json
+```
+
+WSL 运行通过 U、D-up 放置、重抓交接、D 工位对齐及右腕观测。四段右臂过渡均保持左手双指支撑，未观测到桌面接触或碰撞。首次 D 接近阶段触发 `first_D_approach_collision_or_table_contact`，没有执行 quarter，D2 留在队列首位。报告保存在 `cache/rua-g2-build/rua_d2_runtime_wsl_camera.json`。Windows 同一入口此前在工位对齐时以 `carry_path_blocked` 停止，报告为 `cache/rua-g2-build/rua_d2_runtime_win2.json`。带 `--initial-facelets` 的 WSL 运行在 D-up 放置规划时也可能因 `carry_path_blocked` 停止。
+
+独立准备工位 D2 测试仍验证了两次接触转动、每次转后新 RGB-D 核对和合成 D2 状态。它不能替代上面正常桌面运行入口中尚未通过的首次 D 接近与转动阶段。
+
 在 WSL 的独立 D-up 工位试验中，先用新 RGB-D 确定转轴，再通过右爪接触完成一次 D 转动。转角为 −89.05°，左手双指支撑覆盖 12,300/12,300 个采样，右手双指接触覆盖转动阶段 2,800/2,800 个采样，两者均以每指 0.1 N 为门槛。转后 18 格新 RGB-D 足以唯一确认 D，完整仿真面片与确定性结果一致。试验采用 2.0 的仿真指垫滑动摩擦系数，起点为保存的 D-up 持件工位。
 
 从第一转继续使用同一仿真实例，在松爪、退让和右腕补拍后重新读到 D、L 两面，再按视觉位姿规划第二转。第二转右腕夹取偏航 −5°，轨迹终点 −1.427 rad，仿真滑动摩擦系数 2.5，实测转角 −90.92°。第二次搬运、观察与转面共 25,350/25,350 个采样保持左手双指支撑，转动阶段右手也连续双指接触。新读到的 18 格可独立验证第二次 D 和累计 D2。该轨迹仍在独立工位试验中，正常运行入口在下一步 D2 前停止。

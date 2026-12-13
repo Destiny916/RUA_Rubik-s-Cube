@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**当前状态**。Windows 与 WSL 均已接通 G2 MuJoCo 的腕部 RGB-D、追踪、抓取、五面推理和单技能调度。静止参考场景在 RUA 入口通过首步 U。动态参考场景在得到 B2 指令后停在技能执行前。D2 已在 WSL 准备工位验证。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
+**当前状态**。Windows 与 WSL 均已接通 G2 MuJoCo 的腕部 RGB-D、追踪、抓取、五面推理和单技能调度。静止 seed 41 的 RUA 流程通过首步 U，并会尝试后续 D2 准备、工位对齐和接触执行。WSL 在新 RGB-D 核对工位后通过四段右臂过渡，但 D 面首次接近因桌面接触或碰撞门控失败，未执行 D quarter，求解队列保留 D2 并进入恢复。Windows 当前尝试在 D 工位对齐的持件路径检查失败。独立准备工位上的 D2 已在 WSL 完成两次接触转动与逐次 RGB-D 验证。动态 seed 123 仍停在 B2 技能前。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
 
 ## 已验证能力与当前边界
 

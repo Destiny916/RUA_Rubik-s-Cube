@@ -72,7 +72,7 @@ class _D2Turn:
         self.hinge = self.model.joint(HINGE_NAME)
         self.decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
         self.report = {
-            "move": "D2", "success": False, "reason": None, "quarters": [],
+            "move": "D2", "success": False, "reason": None, "stage": "validate_start", "quarters": [],
             "phases": {}, "observation_attempts": [],
         }
 
@@ -101,12 +101,14 @@ class _D2Turn:
             self.model.geom_friction[tip, 0] = 2.0
             if index < 2:
                 self.model.geom_friction[tip, 1] = 0.12
+        self.report["stage"] = "first_turn_yaw"
         if first_yaw_degrees:
             self._yaw_for_first_turn(center, orientation, first_yaw_degrees)
         for tip, index in self.controller.tip_index.items():
             if index < 2:
                 self.model.geom_friction[tip, 1] = 0.015
 
+        self.report["stage"] = "first_turn_pregrasp_plan"
         first_pose = self._capture(center_hint if center_hint is not None else initial.cube_center_world)
         center, orientation = self._checked_pose(first_pose, before)
         axis = orientation[:, 2]
@@ -118,15 +120,23 @@ class _D2Turn:
         first_plan = self._plan_pinch(center, axis, first_closing, sweep=-1.50)
         self.report["pinch_yaw_degrees"] = [first_plan.yaw_degrees]
         first_view = self.command[self.pickup.arm_qpos].copy()
+        self.report["stage"] = "first_turn_transit_and_spin"
         self._move_to_pregrasp("first_D", first_plan)
         self._spin("first_D", first_plan)
         self.controller.turn_in_progress = False
-        after_first, first_read = self._verify_quarter(before, initial_angle, center)
+        after_first, first_read = self._verify_quarter(
+            before, initial_angle, center, require_settled=False,
+        )
         self.controller.turn_in_progress = True
+        self.report["stage"] = "first_turn_settle"
         self._arm_phase("first_D_settle", 0.3, first_plan.path[-1], jaw=SERVO_CLOSE_RAD, both=True)
         self.controller.turn_in_progress = False
+        self.report["stage"] = "verify_first_quarter"
+        self._verify_quarter(before, initial_angle, center, quarter=self.report["quarters"][-1])
+        self.report["stage"] = "clear_first_turn_hand"
         self._clear_right_hand(first_plan, first_view)
 
+        self.report["stage"] = "observe_second_turn_pose"
         second_pose = self._observe_second_pose(first_read.cube_center_world)
         second_center, second_orientation = self._checked_pose(second_pose, after_first)
         second_axis = second_orientation[:, 2]
@@ -136,14 +146,17 @@ class _D2Turn:
             second_center, second_axis, closing, sweep=-1.427, previous_seed=first_plan.path[0],
         )
         self.report["pinch_yaw_degrees"].append(second_plan.yaw_degrees)
+        self.report["stage"] = "second_turn_transit_and_spin"
         self._move_to_pregrasp("second_D", second_plan)
         for tip in self.controller.tip_index:
             self.model.geom_friction[tip, 0] = 2.5
         self.controller.turn_in_progress = True
         self._spin("second_D", second_plan)
+        self.report["stage"] = "second_turn_settle"
         self._arm_phase("second_D_settle", 0.3, second_plan.path[-1], jaw=SERVO_CLOSE_RAD, both=True)
         final_angle, final_speed = self._hinge_state()
         initial_second_angle = initial_angle + self.report["quarters"][0]["angle_rad"]
+        self.report["stage"] = "verify_second_quarter"
         expected, final_read = self._verify_quarter(after_first, initial_second_angle, second_center)
 
         # Also check the compound action from the original visual reading.
@@ -154,6 +167,7 @@ class _D2Turn:
         ):
             raise ValueError("D2 final detent or visual verification failed")
         self.report.update(success=True, expected_facelets=expected, angle_rad=final_angle - initial_angle)
+        self.report["stage"] = "complete"
 
     def _yaw_for_first_turn(self, center, orientation, yaw_degrees):
         model, data = self.model, self.data
@@ -259,11 +273,17 @@ class _D2Turn:
                 return observation
         raise ValueError(observation.reason or "D pose is unavailable after the camera orbit")
 
-    def _verify_quarter(self, before, initial_angle, center_hint):
+    def _verify_quarter(self, before, initial_angle, center_hint, *, quarter=None, require_settled=True):
         angle, speed = self._hinge_state()
         reported_angle = angle - initial_angle
-        quarter = {"move": "D", "angle_rad": reported_angle, "angular_speed_rad_s": speed, "verified": False}
-        self.report["quarters"].append(quarter)
+        if quarter is None:
+            quarter = {
+                "move": "D", "angle_rad": reported_angle,
+                "angular_speed_rad_s": speed, "verified": False,
+            }
+            self.report["quarters"].append(quarter)
+        else:
+            quarter.update(angle_rad=reported_angle, angular_speed_rad_s=speed)
         observation = self._capture(center_hint)
         vision = {
             "status": observation.status, "verified": False, "reason": observation.reason,
@@ -281,9 +301,16 @@ class _D2Turn:
             vision["reason"] = str(error)
             raise
         vision.update(verified=True, known_facelets=54 - observation.partial_facelets.count("?"))
-        if abs(reported_angle + math.pi / 2) >= _ANGLE_TOLERANCE_RAD or self.layers.facelets() != expected:
+        if (
+            abs(reported_angle + math.pi / 2) >= _ANGLE_TOLERANCE_RAD
+            or self.layers.facelets() != expected
+            or (require_settled and abs(speed) >= _SETTLED_SPEED_RAD_S)
+        ):
             raise ValueError("D quarter detent or sticker geometry disagrees with wrist vision")
-        quarter.update(verified=True, expected_facelets=expected)
+        if require_settled:
+            quarter.update(verified=True, expected_facelets=expected)
+        else:
+            quarter["pre_settle_vision"] = vision
         return expected, observation
 
     def _checked_pose(self, observation, expected):

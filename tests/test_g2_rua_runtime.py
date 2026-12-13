@@ -7,10 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from cube_facelets_vision import FaceletVisionResult
 from cube_kinematics import KinematicCube
 from rua_planner import SkillPlanner
 from rubik_state import SOLVED_FACELETS
 from scripts import run_g2_rua_runtime as entry
+from scripts.g2_tabletop_skills import WristFacelets
 
 
 def test_live_credentials_are_checked_before_scene_or_motion(monkeypatch, tmp_path):
@@ -100,6 +102,77 @@ def test_explicit_scripted_client_preserves_the_solver_move():
     assert json.loads(result) == {"skill": "rotate_face", "parameters": {"face": "D", "quarter_turns": 2}}
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(monkeypatch, success):
+    before = SOLVED_FACELETS
+    expected = KinematicCube.from_facelets(before).apply_move("D2").facelets
+
+    class CubeLayers:
+        active_face = "U"
+        data = SimpleNamespace(time=0.0)
+        model = object()
+
+        def facelets(self):
+            return before
+
+        def select(self, face, *, verified_facelets):
+            assert face == "D"
+            assert verified_facelets == before
+            self.active_face = face
+
+    controller = SimpleNamespace(
+        _place_cube=lambda *_args, **_kwargs: {"success": True, "center_world_m": [0.7, -0.04, 0.75]},
+    )
+    callbacks = entry.LiveG2Callbacks.__new__(entry.LiveG2Callbacks)
+    callbacks.controller = controller
+    callbacks.cube_layers = CubeLayers()
+    callbacks.supported_moves = ("U", "D2")
+    callbacks.runtime = SimpleNamespace(inferred_facelets=before)
+    callbacks.data = callbacks.cube_layers.data
+    callbacks.command = object()
+    callbacks.move = lambda *_args, **_kwargs: None
+    callbacks.pickup = object()
+    callbacks.evidence = {}
+    callbacks.turns = {}
+    callbacks._align_d_workcell = lambda *_args: {
+        "center_world_m": [0.7, -0.04, 0.86], "observation_ref": "fresh-workcell-view",
+    }
+    callbacks._capture = lambda *_args, **_kwargs: WristFacelets(
+        FaceletVisionResult("partial_faces", expected, (), None, None, None), "fresh-d2-view",
+    )
+
+    monkeypatch.setattr(
+        entry, "prepare_d_turn",
+        lambda *_args, **_kwargs: {"success": True, "final_visual": {"center_world_m": [0.7, -0.04, 0.8]}},
+    )
+    monkeypatch.setattr(
+        entry, "run_d2",
+        lambda *_args, **_kwargs: {
+            "success": success,
+            "reason": None if success else "first_D_spin_lost_right_bilateral_support",
+            "expected_facelets": expected if success else None,
+            "post_turn_vision": {
+                "verified": success, "status": "partial_faces", "partial_facelets": expected,
+            },
+        },
+    )
+
+    evidence = callbacks.turn("D2")
+
+    assert evidence.success is success
+    assert callbacks.cube_layers.active_face == "D"
+    assert callbacks.controller.cube_layers is callbacks.cube_layers
+    assert callbacks.evidence["D2_setup"]["d2"]["success"] is success
+    if success:
+        assert evidence.move == "D2"
+        assert evidence.wrist.observation_ref.startswith("g2-post-D2-")
+        assert callbacks.turns["D2"] is evidence
+    else:
+        assert evidence.wrist is None
+        assert evidence.reason == "first_D_spin_lost_right_bilateral_support"
+        assert "D2" not in callbacks.turns
+
+
 def test_motion_facelet_consensus_requires_repeated_unambiguous_votes():
     final = ["?"] * 54
     final[2] = "U"
@@ -141,18 +214,28 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
     skills = [step["command"]["skill"] for step in report["steps"]]
     assert skills[:3] == ["track_cube_until_stable", "grasp_and_stabilize_cube", "inspect_cube_state"]
     assert report["held"]
-    assert report["status"] == "incomplete"
     assert not report["success"]
     if scene_name == "scene.xml":
-        assert skills == [*skills[:3], "rotate_face"]
-        assert report["facelet_status"] == "post_turn_observation_verified"
-        assert len(report["remaining_moves"]) == 21
-        assert report["remaining_moves"][0] == "D2"
+        assert skills == [*skills[:3], "rotate_face", "rotate_face"]
+        assert report["steps"][3]["command"]["parameters"] == {"face": "U", "quarter_turns": 1}
+        assert report["steps"][3]["execution"]["completed_move"] == "U"
         assert report["evidence"]["turn"]["success"]
         post = report["evidence"]["post_turn_observation"]
         assert post["observation"]["partial_facelets"] is not None
         assert post["observation_ref"] != report["steps"][2]["observation_ref"]
+        assert report["steps"][4]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
+        d2 = report["evidence"]["D2_setup"]
+        if d2["success"]:
+            assert report["facelet_status"] == "post_turn_observation_verified"
+            assert report["remaining_moves"][0] == "R2"
+            assert d2["d2"]["post_turn_vision"]["verified"]
+        else:
+            assert report["status"] == "failed"
+            assert report["phase"] == "REOBSERVE_AFTER_ERROR"
+            assert report["remaining_moves"][0] == "D2"
+            assert not d2["success"]
     else:
+        assert report["status"] == "incomplete"
         assert skills == skills[:3]
         assert report["phase"] == "ROTATE_FACE"
         assert report["facelet_status"] == "unique_five_face_completion"
@@ -181,7 +264,7 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         assert "turn" not in report["evidence"]
 
 
-def test_cli_executes_supplied_state_u_and_waits_before_d2(monkeypatch, tmp_path):
+def test_cli_executes_supplied_state_u_then_attempts_the_next_supported_d2(monkeypatch, tmp_path):
     asset_dir = os.environ.get("RUA_G2_TEST_ASSETS")
     if not asset_dir:
         pytest.skip("set RUA_G2_TEST_ASSETS to run the machine-asset integration check")
@@ -198,13 +281,10 @@ def test_cli_executes_supplied_state_u_and_waits_before_d2(monkeypatch, tmp_path
         entry.main()
 
     report = json.loads(output.read_text(encoding="utf-8"))
-    assert exit_code.value.code == 2
-    assert report["status"] == "incomplete"
-    assert report["reason"] == "next_contact_turn_requires_controller_binding:D2"
+    assert exit_code.value.code == (2 if report["evidence"]["D2_setup"]["success"] else 1)
     assert report["held"]
-    assert report["remaining_moves"][0] == "D2"
     assert [step["command"]["skill"] for step in report["steps"]] == [
-        "track_cube_until_stable", "grasp_and_stabilize_cube", "rotate_face",
+        "track_cube_until_stable", "grasp_and_stabilize_cube", "rotate_face", "rotate_face",
     ]
     assert report["steps"][1]["facelet_status"] == "supplied_state_accepted"
     assert report["steps"][2]["facelet_status"] == "post_turn_observation_verified"
@@ -213,6 +293,13 @@ def test_cli_executes_supplied_state_u_and_waits_before_d2(monkeypatch, tmp_path
     assert turn["pre_turn_state_source"] == "supplied"
     assert any(color != "?" for color in turn["pre_turn_observed_facelets"])
     assert turn["post_turn_vision"]["verified"]
+    assert report["steps"][3]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
+    if report["evidence"]["D2_setup"]["success"]:
+        assert report["remaining_moves"][0] == "R2"
+        assert report["evidence"]["D2_setup"]["d2"]["post_turn_vision"]["verified"]
+    else:
+        assert report["remaining_moves"][0] == "D2"
+        assert report["status"] == "failed"
     assert "placement" not in report["evidence"]
 
 
