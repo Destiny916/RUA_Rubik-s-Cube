@@ -61,6 +61,7 @@ class OpenAICompatibleChatClient:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "rua-rubiks-cube/0.1",
             },
             method="POST",
         )
@@ -123,7 +124,11 @@ def _context_prompt(context: PlannerContext) -> str:
         "available_skills": list(context.available_skills),
         "expected_cube_move": context.expected_cube_move,
         "skill_parameter_contracts": {
-            name: contract["description"] for name, contract in SKILL_VALIDATORS.items()
+            name: {
+                "description": SKILL_VALIDATORS[name]["description"],
+                "parameters": SKILL_PARAMETER_SCHEMAS.get(name, EMPTY_PARAMETERS_SCHEMA),
+            }
+            for name in context.available_skills
         },
     }
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -206,6 +211,42 @@ def _parse_cube_move(move: str) -> tuple[str, int]:
         raise PlannerError(f"invalid deterministic solver move: {move}")
     return move[0], turns
 
+
+EMPTY_PARAMETERS_SCHEMA = {
+    "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+}
+
+SKILL_PARAMETER_SCHEMAS = {
+    "track_cube_until_stable": {
+        "type": "object",
+        "properties": {
+            "scenario_mode": {"type": "string", "enum": ["stationary_random", "motion_then_stop"]},
+        },
+        "required": ["scenario_mode"],
+        "additionalProperties": False,
+    },
+    "reorient_cube": {
+        "type": "object",
+        "properties": {
+            "quarter_turns_xyz": {
+                "type": "array", "items": {"type": "integer", "minimum": -2, "maximum": 2},
+                "minItems": 3, "maxItems": 3,
+                "description": "Whole-cube quarter turns about x, y, z. At least one value must be nonzero.",
+            },
+        },
+        "required": ["quarter_turns_xyz"],
+        "additionalProperties": False,
+    },
+    "rotate_face": {
+        "type": "object",
+        "properties": {
+            "face": {"type": "string", "enum": ["U", "R", "F", "D", "L", "B"]},
+            "quarter_turns": {"type": "integer", "enum": [-2, -1, 1, 2]},
+        },
+        "required": ["face", "quarter_turns"],
+        "additionalProperties": False,
+    },
+}
 
 SKILL_VALIDATORS = {
     "track_cube_until_stable": {

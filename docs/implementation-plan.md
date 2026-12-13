@@ -8,7 +8,7 @@
 
 ## 结论
 
-GPT-6.2-sol planner 已实现受限的注册技能选择接口。`rua_runtime.py` 已用 mock executor 串接 canonical RGB-D partial-facelet 结果的跨观察累积、唯一五面补全、确定性求解和逐个技能后置条件检查。该协调器没有接入真实传感器或机器人控制器，亦非完整硬件闭环。系统尚未发现 G2 兼容 VLA 检查点。
+GPT-6.2-sol planner 已实现受限的注册技能选择接口，并在 Windows 正常仿真入口完成在线追踪、抓取、读面、缺失面补拍、U 和 D2 单技能调度。`rua_runtime.py` 串接双腕 RGB-D 面片累积、唯一五面补全、确定性求解和逐个技能后置条件检查。U 已通过接触与新图像核验，D2 在工位路径检查处失败并保留待执行队列。实体传感器与机器人控制器尚待接入。
 
 五面补全对有效、朝向已知的标准 3×3 状态可以用角块和棱块合法性约束确定。要将识别结果固定到统一的 U/R/F/D/L/B 方向，校验每种颜色九格、角/棱块方向和置换约束；状态多解、低置信或不合法时应重拍并读第六面。
 
@@ -126,7 +126,7 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 
 - `rua_planner.py` 已提供 OpenAI-compatible GPT-6.2-sol planner 适配器，只能返回一个注册语义技能。调用方提供当前阶段允许技能集和结构化 observation。面转请求还会被校验为 solver 给出的精确下一步。
 - `rotate_face.quarter_turns` 与标准 URFDLB 记法一致，正数表示从目标面外侧观察的顺时针转动，带撇号的 solver move 为负数。执行器须结合魔方当前姿态将此语义映射到世界轴和手臂运动。
-- 当前尚未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。planner API 通过模拟客户端测试，真实 GPT-6.2-sol 服务调用尚未进行。
+- 本机已用现有 Codex provider 配置 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL=gpt-6.2-sol` 的用户环境变量。正常入口在线调用六项技能，U 验证通过，D2 因 `carry_path_blocked` 进入恢复。请求显式标识应用，提示词提供当前可用技能的参数 schema。凭据保存在本机配置中。
 - `rua_runtime.py` 已通过 mock executor 验证单步技能、solver move guard、执行 postcondition 和转面后的 RGB-D 部分状态逐格核对。真实 RUA task adapter、图像引用和 `CubeTargetReport`、真实技能 executor、物理状态回读、timeout/idempotency 审计仍待接入。
 - 动作 vocab 是经注册的语义技能和参数，至少区分 `grasp_and_stabilize_cube`、`reorient_cube`、`rotate_face`、`regrasp`、`place_and_release_cube`。`reorient_cube` 用于改变整颗魔方朝向，`rotate_face` 用于改变魔方的层状态。GPT-6.2-sol 每次输出一个技能，执行器检查白名单、参数范围和前置条件。
 - 上层状态可含 `OBSERVE_SCENE`、`TRACK_CUBE`、`WAIT_FOR_STOP`、`TARGET_STABLE`、`CUBE_STATE_READY`、`SKILL_REQUESTED`、`VERIFY_RESULT`、`RECOVER`、`COMPLETE`。LLM 提议阶段转移，状态机和 validator 对阶段合法性做校验。

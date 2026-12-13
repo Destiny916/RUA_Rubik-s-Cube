@@ -26,7 +26,7 @@
 - `--turn-from-vision` 在静止 seed 41 从腕部读数生成解法并执行首步 U，两端通过转后核验与可选的放置。`scripts.run_g2_rua_runtime` 在动态 seed 123 合并时序与持件读数到 52 格，完整读取五面并唯一补全 L 面。
 - 当前机器尚未接入实体 G2 控制器及腕部深度流，也未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。EVA 模拟传输回环与脚本化技能调度已有自动测试。
 
-下文的请求、结果循环与技能清单描述目标架构。`scripts.run_g2_rua_runtime` 已绑定 MuJoCo 执行器，在线 GPT 调度、完整跨面求解和实体 G2 接入待验。
+下文的请求、结果循环与技能清单描述目标架构。`scripts.run_g2_rua_runtime` 已绑定 MuJoCo 执行器，在线 GPT-6.2-sol 已调度到首步 U 验证及 D2 尝试，完整跨面求解和实体 G2 接入待验。
 
 ## 场景和启动模式
 
@@ -71,7 +71,7 @@
 
 ## LLM 与 RUA 的请求和结果循环
 
-`rua_planner.py` 提供使用 OpenAI-compatible endpoint 和默认模型 `gpt-6.2-sol` 的受限 planner，并通过模拟客户端测试。当前主机未配置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有进行 live endpoint 调用。`rua_runtime.py` 每步传入当前阶段允许技能和结构化 observation，并将 solver 首步作为 `expected_cube_move`。对 rotate_face 结果，还要核对执行 postcondition、完成的准确 move 和 RGB-D partial facelet 观察与预测逻辑状态一致，才推进求解队列。相机采集与变换、稳定目标和抓取前置检查、真实 RUA skill executor、低层策略/控制器调用、物理状态回读仍待接入。LLM 不直接生成关节角或高速控制量。
+`rua_planner.py` 提供使用 OpenAI-compatible endpoint 和默认模型 `gpt-6.2-sol` 的受限 planner。当前主机已配置用户环境变量并在普通 MuJoCo 入口完成在线单技能调用。提示词包含当前可用技能的参数 JSON schema。`rua_runtime.py` 每步传入当前阶段允许技能和结构化 observation，并将 solver 首步作为 `expected_cube_move`。对 rotate_face 结果，还要核对执行 postcondition、完成的准确 move 和 RGB-D partial facelet 观察与预测逻辑状态一致，才推进求解队列。相机采集与变换、稳定目标和抓取前置检查、真实 RUA skill executor、低层策略/控制器调用、物理状态回读仍待接入。LLM 不直接生成关节角或高速控制量。
 
 ```text
 用户任务与场景模式

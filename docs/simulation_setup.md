@@ -368,7 +368,7 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 .venv\Scripts\python.exe -m scripts.run_g2_rua_runtime "$build\contact-motion.xml" --scripted-planner --output "$build\rua_motion.json"
 ```
 
-运行入口将确定性求解器、单技能调度和同一 MuJoCo 仿真实例连起来。使用在线调度时，配置 `LLM_BASE_URL`、`LLM_API_KEY` 并去掉 `--scripted-planner`。可用 `LLM_MODEL` 指定模型，默认是 `gpt-6.2-sol`。以下复测由脚本化客户端驱动，实际在线模型调用仍待验证。
+运行入口将确定性求解器、单技能调度和同一 MuJoCo 仿真实例连起来。使用在线调度时，配置 `LLM_BASE_URL`、`LLM_API_KEY` 并去掉 `--scripted-planner`。可用 `LLM_MODEL` 指定模型，默认是 `gpt-6.2-sol`。下表保留脚本化客户端复测结果，在线模型结果见本节后续记录。
 
 | 场景 | Windows | WSL Ubuntu 24.04.5 EGL | 结束状态 |
 | --- | --- | --- | --- |
@@ -427,4 +427,20 @@ WSL 运行通过 U、D-up 放置、重抓交接、D 工位对齐及右腕观测�
 
 G2 桌面场景的机械臂关节保持初始姿态，场景魔方仍是单刚体，不能通过该场景的接触物理执行 `rotate_face`。独立 `LayeredCubeSimulator` 以世界锚定 fixture 实现伺服 hinge/carrier 层转，模拟 turn 完成后从 body pose 读回状态；它没有机器人、夹爪或相机，不能证明真实接触操作。Ominipicker 新增的 18 个逐 link convex 碰撞几何体已通过转换加载与结构测试，但上述桌面区域探测没有得到可用的张开进场、双指夹持组合，尚无抬升保持证据。早期 `StableCubeTracker` 以贴纸簇参考点和外观变化监测运动。RUA 的 `RGBDCubePoseTracker` 则以标定双腕 RGB-D 拟合魔方中心与朝向，并从相邻有效帧估计线速度、角速度和连续静止时长。facelet decoder 和 mock runtime 已在模拟数据上验证部分 facelet 输出、合并与逐步逻辑状态核对，但真实相机颜色/外参泛化、手臂运动补偿、物理重定向后的观测融合和实体 runtime 相机读面尚未验证。桌面 plane 只用于约束中心高度，少面时的完整中心/姿态约束仍有限。
 
-`rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 夹爪基座穿透；更换逐 link convex 碰撞网格后的桌面扫描仍无有效 pinch pose，探测候选出现约 38–41 mm 基座穿透。位置型 DLS 探测不是可达性证书，且没有闭合抬升保持测试。`rua_planner.py` 有 GPT-6.2-sol OpenAI-compatible client 和模拟客户端测试；当前机器未设置 `LLM_BASE_URL` 和 `LLM_API_KEY`，没有真实 endpoint 调用。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。惯性专项测试直接运行 `_normalize_urdf`，确认非对角 URDF 张量在 URDF 规范化后保持 link 系张量不变、COM 位置不变，并输出主轴对角张量。
+`rubik_partial.py` 的五面唯一补全算法现在由 `rua_runtime.py` 在 mock runtime 中调用。canonical observation accumulation、失败恢复和逐 turn 的视觉 postcondition 检查已有模拟测试。实际 RGB-D acquisition、机械臂重定位后的相机/world 至 canonical 变换、目标跟踪报告输入、RUA 控制器 adapter、低层动作 executor 和物理 postcondition 仍未实现。尚未在 RUA repo、LLM_VLA/EVA cache 中找到 G2 抓取/拧面训练 checkpoint。Windows PnP 检查未发现 G2 控制器或腕部相机硬件，没有进行实体机器人测试。预抓取 IK 只验证无碰撞预抓取点。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 夹爪基座穿透；更换逐 link convex 碰撞网格后的桌面扫描仍无有效 pinch pose，探测候选出现约 38–41 mm 基座穿透。位置型 DLS 探测不是可达性证书，且没有闭合抬升保持测试。`rua_planner.py` 的在线 GPT-6.2-sol 调用结果见上文单技能入口记录。魔方分层物理、完整 pose/angular velocity 估计、抓取、重定向、转面和放置闭环仍待实现。惯性专项测试直接运行 `_normalize_urdf`，确认非对角 URDF 张量在 URDF 规范化后保持 link 系张量不变、COM 位置不变，并输出主轴对角张量。
+
+
+## 在线 GPT-6.2-sol 单技能仿真记录
+
+2026-12-14，本机复用已配置的 Codex OpenAI-compatible provider，将 endpoint、凭据和 `gpt-6.2-sol` 写入 Windows 用户环境变量 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`。终端需重新打开以继承这些变量。模型请求使用应用 User-Agent，当前可用技能的参数 JSON schema 随结构化观测发送，模型输出继续经过原有 validator。
+
+Windows seed 41 普通入口依次收到 `track_cube_until_stable`、`grasp_and_stabilize_cube`、`inspect_cube_state`、`inspect_missing_faces`、`rotate_face(U)`、`rotate_face(D2)`。补拍合计读取 45 格并唯一补齐 R 面，回位误差 1.758 mm、1.457°。U 通过新 RGB-D 的 18 格核验。D-up 放置和重抓后，D 工位路径检查返回 `carry_path_blocked`，运行进入 `REOBSERVE_AFTER_ERROR`，保持 `held=true`，D2 仍为队列首步。报告位于 `E:/workspace/cache/rua-g2-build/live_gpt62sol_runtime_windows.json`。
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.run_g2_rua_runtime `
+  E:\workspace\cache\rua-g2-build\scene.xml `
+  --max-steps 8 `
+  --output E:\workspace\cache\rua-g2-build\live_gpt62sol_runtime_windows.json
+```
+
+缺失面补拍、planner、runtime 和 G2 adapter 的带场景资源目标测试在 Windows 与 WSL 各通过 97 项，包含一次本机 HTTP 服务验证和两条既有第三方 Pydantic 弃用警告。在线运行仍受 D2 接触路线及后续跨面技能限制。
