@@ -23,6 +23,7 @@
 - `run_g2_layered_tabletop.py` 在同一 MuJoCo 运行中执行跟踪、抓取、交接及指定试验。静止 seed 41 在持件补拍并核对回位后读到 45 格，唯一补全 R 面，确定性求解器输出 22 步。运动后停止 seed 123 的持件读面覆盖 33 格，返回 `need_more_faces`。
 - `--turn-u` 已在两种参考场景验证双臂接触驱动的 U。静止 seed 41 还通过了 `--initial-facelets` 的来参状态核对和转后放置。装载场景时可指定任一面为被动转层，双臂执行轨迹目前验证到 U。
 - 静止 seed 41 的 `--turn-u2 --place-after-turn` 在同一仿真状态连续执行两个 U。右手松爪退回观察位，第二次依照新腕部 RGB-D 重算接近姿态。两次转后均通过视觉复核，随后放回桌面。夹持恢复和切换到其他面的连续解法仍待验证。
+- `--turn-from-vision` 在静止 seed 41 从腕部读数生成解法并执行首步 U，两端通过转后核验与可选的放置。运动 seed 123 暂停在补齐读面前。当前入口直接使用确定性求解器选择首步，LLM 调度仍由 RUA runtime 单独验证。
 - 当前机器尚未接入实体 G2 控制器及腕部深度流，也未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。EVA 模拟传输回环与脚本化技能调度已有自动测试。
 
 下文的请求/结果循环、技能清单和状态机描述完整目标架构。`rua_runtime.py` 提供从 mock stable-track/grasp gate 到 solver move/release 的单技能状态协调，尚未连接真实 RGB-D acquisition、相机标定/运动补偿、G2 低层运动或物理抓取 executor。

@@ -445,6 +445,11 @@ TURN_LEFT_HOLD_RAD = np.array([
     0.6977154831236788, -1.8768878651510377, -0.5588170938694198, -0.9084962846143751,
     1.0724386295442887, 1.0081867614422149, 0.4874569040457943,
 ])
+# Left wrist target after returning from the seed-41 held inspection.
+INSPECTED_TURN_LEFT_HOLD_RAD = np.array([
+    0.6894027093924494, -1.8729048056571889, -0.5538152488400903, -0.8938909135081461,
+    1.0562244843322035, 0.9957486428933632, 0.6553312856350807,
+])
 TURN_RIGHT_SEED_RAD = np.array([
     0.4924020964554695, -1.3899890278610378, -0.2537278425895926, -0.8122560905246461,
     0.2414469015221123, -0.9664792159148534, 1.257519685904403,
@@ -521,14 +526,18 @@ class TabletopTurn(LowerLayerHandoff):
         self._check_carry_path(data, command, target, observation)
         move("align_for_turn", 2.0, target, require_left=True)
         move("aligned_hold", 0.6, target, require_left=True)
-        first = self._execute_quarter_turn(data, command, move, before, center_hint=workcell_center)
+        source = "supplied" if self.initial_facelets is not None else "simulation_geometry"
+        first = self._execute_quarter_turn(
+            data, command, move, before, center_hint=workcell_center, state_source=source,
+        )
         if self.half_turn:
             result = {"move": "U2", "success": False, "quarters": [first]}
             if first["success"]:
                 try:
                     second = self._execute_quarter_turn(
                         data, command, move, first["expected_facelets"],
-                        center_hint=first["pre_turn_center_world_m"], second_quarter=True,
+                        center_hint=first["pre_turn_center_world_m"],
+                        state_source="verified_previous_turn", second_quarter=True,
                     )
                 except ValueError as error:
                     result["reason"] = str(error)
@@ -546,7 +555,7 @@ class TabletopTurn(LowerLayerHandoff):
                 result["placement"] = {"success": False, "reason": str(error)}
         return {**observation, "turn": result}
 
-    def _execute_quarter_turn(self, data, command, move, before, *, center_hint, second_quarter=False):
+    def _execute_quarter_turn(self, data, command, move, before, *, center_hint, state_source, second_quarter=False):
         model, pickup = self.model, self.pickup
         mujoco.mj_forward(model, data)
         with mujoco.Renderer(model, width=640, height=480) as renderer:
@@ -554,14 +563,18 @@ class TabletopTurn(LowerLayerHandoff):
         visual_pose = RGBDFaceletDecoder().decode_multiview(frames, cube_center_hint_world=center_hint)
         if visual_pose.cube_center_world is None or visual_pose.cube_rotation_world is None:
             raise ValueError(visual_pose.reason or "pre_turn_pose_unavailable")
-        if second_quarter or self.initial_facelets is not None:
+        if state_source != "simulation_geometry":
             _check_supplied_facelets(before, visual_pose.partial_facelets)
         center = np.asarray(visual_pose.cube_center_world)
         rotation = np.asarray(visual_pose.cube_rotation_world)
-        pregrasp, path = self._plan_turn(data, center, rotation, second_quarter=second_quarter)
+        from_inspection = state_source == "wrist_rgbd"
+        angled_approach = second_quarter or from_inspection
+        pregrasp, path = self._plan_turn(
+            data, center, rotation, angled_approach=angled_approach, jaw_offset_m=0.0015 if from_inspection else 0.0,
+        )
         view = command[pickup.arm_qpos].copy()
         spin_time = 0.42 if self.motion else 0.28
-        use_transit = self.motion or second_quarter
+        use_transit = self.motion or angled_approach
         steps = [
             *((("turn_transit", 1.4, RIGHT_TRANSIT_RAD, OPEN_ANGLE_RAD),) if use_transit else ()),
             ("turn_pregrasp", 1.4, pregrasp, OPEN_ANGLE_RAD),
@@ -580,12 +593,12 @@ class TabletopTurn(LowerLayerHandoff):
         hinge = model.joint(HINGE_NAME)
         angle_before = float(data.qpos[hinge.qposadr[0]])
         turn_torque = 0.7 if self.motion else SERVO_TORQUE_LIMIT_NM
-        if second_quarter:
+        if angled_approach:
             turn_torque = 0.5
         if use_transit:
-            # Simulation pad coefficient calibrated for contact in the motion-scene grip.
+            # Simulation pad coefficient calibrated for the supporting grip.
             for tip in self.tip_index.keys() - self.right_tips:
-                model.geom_friction[tip, 0] = 1.8 if second_quarter else 1.3
+                model.geom_friction[tip, 0] = 1.8 if angled_approach else 1.3
         self.turn_in_progress = True
         try:
             for label, duration, angles, jaw in steps:
@@ -600,23 +613,19 @@ class TabletopTurn(LowerLayerHandoff):
         mujoco.mj_forward(model, data)
         measured = float(data.qpos[hinge.qposadr[0]]) - angle_before
         finger_loads, _ = self._contacts(data, set())
-        # In the motion-scene grip, contact can shift the cube within the
-        # supporting fingers. Estimate its center again from the fresh frames.
+        # The cube can shift within the supporting fingers during contact.
         post_center_hint = None if use_transit else visual_pose.cube_center_world
-        decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025) if second_quarter else None
+        decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025) if angled_approach else None
         vision = _observe_post_turn(model, data, before, "U", cube_center_hint_world=post_center_hint, decoder=decoder)
         expected = KinematicCube.from_facelets(before).apply_move("U").facelets
         try:
             geometry_matches = measure_facelets(model, data) == expected
         except ValueError:
             geometry_matches = False
-        source = "verified_previous_turn" if second_quarter else (
-            "supplied" if self.initial_facelets is not None else "simulation_geometry"
-        )
         return {
             "move": "U", "angle_rad": measured, "pre_turn_center_world_m": visual_pose.cube_center_world,
             "pre_turn_observed_facelets": visual_pose.partial_facelets,
-            "pre_turn_state_source": source,
+            "pre_turn_state_source": state_source,
             "expected_facelets": expected, "post_turn_vision": vision,
             "success": (
                 abs(measured + math.pi / 2) < 0.035 and abs(float(data.qvel[hinge.dofadr[0]])) < 0.04
@@ -711,11 +720,11 @@ class TabletopTurn(LowerLayerHandoff):
             workcell_rotation @ wrist_in_cube, data.qpos[self.left_qpos],
         )
 
-    def _plan_turn(self, data, center, rotation, *, second_quarter=False):
+    def _plan_turn(self, data, center, rotation, *, angled_approach=False, jaw_offset_m=0.0):
         model, pickup = self.model, self.pickup
         proxy = copy(data)
         axis = rotation[:, 2]
-        if second_quarter:
+        if angled_approach:
             closing = Rotation.from_rotvec(axis * math.radians(-7.5)).apply(-rotation[:, 1])
             tilt = math.radians(30.0)
             pivot_height, depth, end_angle = 0.026, 0.143, -1.50
@@ -734,20 +743,76 @@ class TabletopTurn(LowerLayerHandoff):
         approach = -axis * math.cos(tilt) + np.cross(closing, -axis) * math.sin(tilt)
         orientation = np.column_stack((np.cross(closing, approach), closing, approach))
         pivot = center + pivot_height * axis
-        grasp = _solve_wrist(model, proxy, pickup.arm_ids, pickup.base, pivot - depth * approach, orientation, seed)
+        grasp_pivot = pivot + jaw_offset_m * closing
+        wrist_offset = jaw_offset_m * closing - depth * approach
+        grasp = _solve_wrist(
+            model, proxy, pickup.arm_ids, pickup.base, grasp_pivot - depth * approach, orientation, seed,
+        )
         path = [grasp]
         seed = grasp
         for angle in np.linspace(0, end_angle, 11)[1:]:
             turn = Rotation.from_rotvec(axis * angle).as_matrix()
+            position = (
+                pivot + turn @ wrist_offset if jaw_offset_m else pivot - depth * (turn @ approach)
+            )
             seed = _solve_wrist(
-                model, proxy, pickup.arm_ids, pickup.base, pivot - depth * (turn @ approach), turn @ orientation, seed
+                model, proxy, pickup.arm_ids, pickup.base, position, turn @ orientation, seed,
             )
             path.append(seed)
         pregrasp = _solve_wrist(
-            model, proxy, pickup.arm_ids, pickup.base, pivot - (depth + 0.045) * approach, orientation,
-            grasp if second_quarter else pregrasp_seed,
+            model, proxy, pickup.arm_ids, pickup.base, grasp_pivot - (depth + 0.045) * approach, orientation,
+            grasp if angled_approach else pregrasp_seed,
         )
         return pregrasp, path
+
+
+class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
+    """Execute the first supported solver move from the held visual reading."""
+
+    def __init__(self, pickup, *, motion, place, tabletop_facelets):
+        super().__init__(pickup, motion=motion, place=place)
+        self.tabletop_facelets = tabletop_facelets
+
+    def _read_unlocked_cube(self, data, start, advance):
+        command = start.copy()
+
+        def move(label, duration, goal, **kwargs):
+            report = advance(label, duration, goal, **kwargs)
+            command[:] = goal
+            return report
+
+        observation = HeldCubeInspection._read_unlocked_cube(self, data, command, move)
+        inspection = observation["inspection"]
+        moves = inspection["solver_moves"]
+        planned = moves[0] if moves else None
+        result = {"move": planned, "success": False}
+        if planned != "U":
+            result["reason"] = (
+                "visual_state_unresolved" if moves is None else
+                "visual_first_move_unsupported" if planned else "cube_already_solved"
+            )
+            return {**observation, "turn": result}
+
+        try:
+            with mujoco.Renderer(self.model, width=640, height=480) as renderer:
+                frames, _ = _capture_wrist_views(self.model, data, renderer, None, data.time)
+            restored = self._carry_observation(RGBDFaceletDecoder().decode_multiview(frames))
+            target = command.copy()
+            target[self.left_qpos] = INSPECTED_TURN_LEFT_HOLD_RAD
+            self._check_carry_path(data, command, target, restored)
+            move("align_for_turn", 2.0, target, require_left=True)
+            move("aligned_hold", 0.6, target, require_left=True)
+            result = self._execute_quarter_turn(
+                data, command, move, inspection["resolved_facelets"], center_hint=None, state_source="wrist_rgbd",
+            )
+        except ValueError as error:
+            result["reason"] = str(error)
+        if self.place and result["success"]:
+            try:
+                result["placement"] = self._place_cube(data, command, move, None)
+            except ValueError as error:
+                result["placement"] = {"success": False, "reason": str(error)}
+        return {**observation, "turn": result}
 
 
 def build_layered_tabletop(scene_path: Path, *, active_face: str = "U") -> mujoco.MjModel:
@@ -777,14 +842,15 @@ def _check_supplied_facelets(supplied: str, observed: str | None) -> None:
 def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
     turn_u: bool = False, turn_u2: bool = False, place_after_turn: bool = False, inspect_held: bool = False,
-    initial_facelets: str | None = None,
+    initial_facelets: str | None = None, turn_from_vision: bool = False,
 ) -> dict:
-    if turn_u and turn_u2:
-        raise ValueError("choose either U or U2")
+    if sum((turn_u, turn_u2, turn_from_vision)) > 1:
+        raise ValueError("choose one turn trial")
     requested_move = "U2" if turn_u2 else "U" if turn_u else None
-    if inspect_held and (requested_move or lower_layer):
+    turning = requested_move is not None or turn_from_vision
+    if inspect_held and (turning or lower_layer):
         raise ValueError("inspection requires its own trial")
-    if place_after_turn and requested_move is None:
+    if place_after_turn and not turning:
         raise ValueError("placement requires the contact-turn trial")
     if initial_facelets is not None and requested_move is None:
         raise ValueError("initial facelets require the contact-turn trial")
@@ -825,13 +891,18 @@ def run_trial(
         handoff = TabletopTurn(
             pickup, motion=motion, place=place_after_turn, initial_facelets=initial_facelets, half_turn=turn_u2,
         )
-    elif inspect_held:
+    elif inspect_held or turn_from_vision:
         # Capture the stopped cube before grasp occludes its side stickers.
         with mujoco.Renderer(model, width=640, height=480) as renderer:
             mujoco.mj_forward(model, data)
             frames, _ = _capture_wrist_views(model, data, renderer, None, data.time)
         tabletop_view = RGBDFaceletDecoder(max_face_plane_error_m=0.0025).decode_multiview(frames)
-        handoff = HeldCubeInspection(pickup, motion=motion, tabletop_facelets=tabletop_view.partial_facelets)
+        if turn_from_vision:
+            handoff = VisualTabletopTurn(
+                pickup, motion=motion, place=place_after_turn, tabletop_facelets=tabletop_view.partial_facelets,
+            )
+        else:
+            handoff = HeldCubeInspection(pickup, motion=motion, tabletop_facelets=tabletop_view.partial_facelets)
     elif lower_layer:
         handoff = LowerLayerHandoff(pickup, motion=motion)
     else:
@@ -842,23 +913,12 @@ def run_trial(
     except ValueError:
         final_facelets = None
     expected = manifest["facelets_urfdlb"]
-    turn_succeeded = True
+    turn_succeeded = not turning
     placement_succeeded = not place_after_turn
-    if requested_move is not None:
-        expected = KinematicCube.from_facelets(expected).apply_move(requested_move).facelets
-        turn = handoff_report.get("unlocked_wrist_observation", {}).get("turn", {})
-        turn_succeeded = turn.get("success", False)
-        report["requested_move"] = requested_move
-        if "reason" in turn:
-            report["reason"] = turn["reason"]
-        if place_after_turn:
-            placement = turn.get("placement", {})
-            placement_succeeded = placement.get("success", False)
-            if "reason" in placement:
-                report["reason"] = placement["reason"]
     vision_matches = True
-    if inspect_held and handoff_report["handoff_succeeded"]:
-        inspection = handoff_report["unlocked_wrist_observation"]["inspection"]
+    observation = handoff_report.get("unlocked_wrist_observation", {})
+    inspection = observation.get("inspection")
+    if inspection is not None:
         observed = inspection["partial_facelets"]
         resolved = inspection["resolved_facelets"]
         vision_matches = (
@@ -868,6 +928,23 @@ def run_trial(
         inspection["matches_scene_for_validation"] = vision_matches
         if not vision_matches:
             report["reason"] = "inspection_disagrees_with_scene"
+        if turn_from_vision:
+            report["solver_moves"] = inspection["solver_moves"]
+            requested_move = observation["turn"]["move"]
+    if requested_move is not None:
+        report["requested_move"] = requested_move
+    if turning:
+        turn = observation.get("turn", {})
+        turn_succeeded = turn.get("success", False)
+        if requested_move is not None:
+            expected = KinematicCube.from_facelets(expected).apply_move(requested_move).facelets
+        if "reason" in turn:
+            report["reason"] = turn["reason"]
+        if place_after_turn:
+            placement = turn.get("placement", {})
+            placement_succeeded = placement.get("success", False)
+            if "reason" in placement:
+                report["reason"] = placement["reason"]
     report.update(
         success=handoff_report["handoff_succeeded"] and turn_succeeded and placement_succeeded and vision_matches
         and final_facelets == expected,
@@ -888,6 +965,7 @@ def main() -> None:
     turns = parser.add_mutually_exclusive_group()
     turns.add_argument("--turn-u", action="store_true", help="Continue the lower-layer handoff with one U turn.")
     turns.add_argument("--turn-u2", action="store_true", help="Execute U2 and verify each quarter turn.")
+    turns.add_argument("--turn-from-vision", action="store_true", help="Inspect the held cube and execute the solver's first supported move.")
     parser.add_argument("--inspect-held", action="store_true", help="Read another view and verify pose restoration.")
     parser.add_argument("--place-after-turn", action="store_true", help="Put the verified cube down after turning.")
     parser.add_argument(
@@ -896,21 +974,21 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    turning = args.turn_u or args.turn_u2
+    turning = args.turn_u or args.turn_u2 or args.turn_from_vision
     if args.inspect_held and (turning or args.lower_layer):
         parser.error("--inspect-held runs a separate trial")
     if (args.lower_layer or turning or args.inspect_held) and args.preferred_observation:
         parser.error("the lower-layer and turn trials use their own observation poses")
     if args.place_after_turn and not turning:
-        parser.error("--place-after-turn requires --turn-u or --turn-u2")
-    if args.initial_facelets is not None and not turning:
+        parser.error("--place-after-turn requires a turn trial")
+    if args.initial_facelets is not None and not (args.turn_u or args.turn_u2):
         parser.error("--initial-facelets requires --turn-u or --turn-u2")
     try:
         report = run_trial(
             args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer,
             turn_u=args.turn_u, turn_u2=args.turn_u2, place_after_turn=args.place_after_turn,
             inspect_held=args.inspect_held,
-            initial_facelets=args.initial_facelets,
+            initial_facelets=args.initial_facelets, turn_from_vision=args.turn_from_vision,
         )
     except ValueError as error:
         parser.error(str(error))

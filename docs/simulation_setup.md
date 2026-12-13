@@ -332,6 +332,23 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 
 两端均完成放置，最终 54 格与 U2 预期一致。该场景首次转动的完整参考状态来自仿真贴纸位置，随后以 RGB-D 验证结果推进。两端均通过 292 项 pytest。运动后停止的 U2、跨面转动和求解器自动调度仍待联调。
 
+## 从五面 RGB-D 读数执行求解首步
+
+```powershell
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\scene.xml" --turn-from-vision --place-after-turn --output "$build\visual_first_turn.json"
+```
+
+静止 seed 41 在同一仿真回合中依次完成视觉静止确认、抓取与交接、持件补拍和回位。读取 45 格后唯一补全 R 面。确定性求解器使用所得 54 格生成 22 步，执行器选取首步 U，重新观测对准后的魔方并核对格色，再接触驱动转面。仿真贴纸位置用于评测终态。
+
+| 验证项 | Windows | WSL Ubuntu 24.04.5 EGL |
+| --- | ---: | ---: |
+| 转角 | −89.71° | −89.08° |
+| 转后新帧核对格数 | 18 | 18 |
+| 转面及观察阶段左手双指支撑 | 15,100 / 15,100 | 15,100 / 15,100 |
+| 转后放置 | 通过 | 通过 |
+
+右爪使用经仿真验证的侧向偏移与力矩上限，左腕使用补拍回位后的试验工位。两端 pytest 各通过 292 项，原 `--turn-u2 --place-after-turn` 均回归通过。运动 seed 123 读到 33 格，返回 `visual_state_unresolved`，保持持件并停止转面。该试验只执行求解首步，放置是可选的单步验收。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
