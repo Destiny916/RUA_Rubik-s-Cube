@@ -379,6 +379,12 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 
 可添加 `--initial-facelets <URFDLB>` 使用与场景清单一致的合法 54 格状态。程序在加载仿真模型前校验状态，确认抓到稳定目标后直接进入求解队列首步。静止 seed 41 的来参模式在 Windows 与 WSL 分别完成 −90.93°、−90.95° 的 U，转前各核对 15 格，转后各核对 18 格，下一步为 D2。若来参已复原，实际放置前仍需用持件观测确认复原。
 
+### 按需补拍缺失面
+
+G2 单技能入口现在把首次持件观察与缺失面补拍分成两次调度。首次观察不足五个完整面时，runtime 进入 `REORIENT_CUBE`，向调度器提供空参数的 `inspect_missing_faces` 和 `stop_and_reobserve`。补拍技能根据当前缺失格选择观察姿态，在同一仿真实例中保持左手支撑，完成双腕 RGB-D 采集和回位。它校验回位误差不超过 4 mm、5°，被动层角漂移小于 0.02 rad、速度小于 0.04 rad/s，并在全部检查通过后提交新的 canonical 面片和观察引用。第一条补拍轨迹仍不足时，可继续尝试四个有界观察转角，耗尽后进入恢复。
+
+2026-12-14 的正常入口复测中，Windows 运动 seed 123 依次调用跟踪、抓取、首次读面、缺失面补拍，读到 52/54 格并唯一补齐 L 面，回位误差为 2.861 mm、4.608°，随后因 B2 尚未绑定而返回 `incomplete`。WSL 静止 seed 41 通过相同四个技能读到 45 格并唯一补齐 R 面，回位误差为 1.699 mm、1.457°，随后完成 U 并在 D2 接近阶段触发碰撞门控。对应报告为 `cache/rua-g2-build/runtime_missing_faces_motion_win.json` 和 `runtime_missing_faces_stationary_wsl.json`。补拍后 runtime 继续逐条执行求解队列，默认技能调用上限为 40，可用 `--max-steps` 调整。
+
 ## D 接触转动与 B 面可达性试验
 
 ## RUA 入口中的 D2 尝试

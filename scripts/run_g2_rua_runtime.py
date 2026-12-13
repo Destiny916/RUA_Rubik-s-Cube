@@ -16,14 +16,15 @@ from scipy.spatial.transform import Rotation
 
 from cube_facelets_vision import FaceletVisionResult, RGBDFaceletDecoder
 from cube_kinematics import KinematicCube
+from cube_pose import FACE_NORMALS
 from rua_planner import SkillPlanner
 from rua_runtime import CubeTaskRuntime, RuntimePhase
-from rubik_state import SOLVED_FACELETS, validate_facelets
+from rubik_state import FACES, SOLVED_FACELETS, validate_facelets
 from scripts.compare_g2_grasp_contact import GraspTrial, _target_pose
 from scripts.g2_d_face_turn import run_d2
 from scripts.g2_d_regrasp import prepare_d_turn
 from scripts.g2_tabletop_skills import G2TabletopSkills, TurnEvidence, WristFacelets
-from scripts.run_g2_contact_turn import measure_facelets
+from scripts.run_g2_contact_turn import HINGE_NAME, measure_facelets
 from scripts.run_g2_handoff import MIN_CONTACT_N
 from scripts.run_g2_layered_tabletop import (
     HeldCubeInspection,
@@ -50,6 +51,9 @@ _D_WORKCELL_RIGHT_VIEW_RAD = np.array([
     0.9070335222962086, -0.9132430633923436, -1.1163851379841643,
     -1.864084413298722, 0.0988246802817336, -0.04807067983467902, -0.1494439541933507,
 ])
+DEFAULT_MAX_STEPS = 40
+_ADDITIONAL_INSPECTION_ROLLS = (-50.0, -30.0, 30.0, 50.0)
+_OBLIQUE_INSPECTION_ANGLES = (-120.0, 32.0)
 
 
 def _require_left_support(label, evidence, *, max_slip_m):
@@ -86,7 +90,9 @@ class RuntimeTabletopTurn(VisualTabletopTurn):
     def _read_unlocked_cube(self, data, command, advance):
         if self.initial_facelets is not None and self.initial_facelets != SOLVED_FACELETS:
             return LowerLayerHandoff._read_unlocked_cube(self, data, command, advance)
-        return HeldCubeInspection._read_unlocked_cube(self, data, command, advance)
+        return HeldCubeInspection._read_unlocked_cube(
+            self, data, command, advance, defer_extra_view=self.initial_facelets is None,
+        )
 
 
 class LiveG2Callbacks:
@@ -103,6 +109,7 @@ class LiveG2Callbacks:
         self.cube_layers = SwitchableCubeLayer(model, data) if model is not None and data is not None else None
         self.supported_moves = ("U", "D2") if manifest.get("mode") == "stationary_random" else ("U",)
         self.turns = {}
+        self.inspection_rolls = None
 
     def track(self):
         captures = []
@@ -182,6 +189,66 @@ class LiveG2Callbacks:
             "partial_faces", partial, (), view["center_world_m"], view["rotation_world"], None,
         )
         return WristFacelets(observation, self._reference("held-inspection"))
+
+    def inspect_missing_faces(self):
+        controller = self.controller
+        initial = self.evidence["inspection"]["unlocked_wrist_observation"]
+        attempts = self.evidence.setdefault("missing_face_inspections", [])
+        previous = attempts[-1]["restored_pose"] if attempts else initial["restored_pose"]
+        observed = self.runtime.accumulated_facelets
+        counts = {face: observed[index * 9 : index * 9 + 9].count("?") for index, face in enumerate(FACES)}
+        target_face = max(counts, key=counts.get)
+        hinge = self.data.joint(HINGE_NAME)
+        angle = float(hinge.qpos[0])
+
+        def move(label, duration, goal):
+            return self.move(label, duration, goal, require_left=True)
+
+        if not attempts and controller.motion:
+            result, displacement, rotation_error = controller._inspect_motion_additional_view(
+                self.data, self.command, move, initial, "?" * 54,
+            )
+            partial, restored = result["partial_facelets"], result["restored_pose"]
+            report = result["report"]
+        else:
+            if not attempts:
+                roll, shift, phase = -75.0, (0.0, 0.03, 0.03), "inspection_bottom"
+            else:
+                roll = self._next_inspection_roll(target_face, previous)
+                shift, phase = (0.0, 0.0, 0.06), f"inspection_missing_{len(attempts) + 1}"
+            partial, restored, displacement, rotation_error = controller._inspect_view(
+                self.data, self.command, move, previous, initial, roll, shift,
+                phase=phase, travel=3.0, right_camera_angles=_OBLIQUE_INSPECTION_ANGLES,
+            )
+            report = {"roll_degrees": roll}
+        if abs(float(hinge.qpos[0]) - angle) >= 0.02 or abs(float(hinge.qvel[0])) >= 0.04:
+            raise ValueError("missing_face_inspection_layer_drift")
+        reference = self._reference("missing-face-inspection")
+        attempts.append({
+            **report, "target_face": target_face, "partial_facelets": partial, "observation_ref": reference,
+            "known_facelets": 54 - controller._merge_view(observed, partial).count("?"),
+            "restored_pose": restored, "restored_center_error_m": displacement,
+            "restored_rotation_error_rad": rotation_error,
+        })
+        observation = FaceletVisionResult(
+            "partial_faces", partial, (), restored["center_world_m"], restored["rotation_world"], None,
+        )
+        return WristFacelets(observation, reference)
+
+    def _next_inspection_roll(self, face, pose):
+        if self.inspection_rolls is None:
+            normal = np.asarray(pose["rotation_world"]) @ FACE_NORMALS[face]
+            yaw, elevation = np.deg2rad(_OBLIQUE_INSPECTION_ANGLES)
+            camera_direction = np.array((
+                np.cos(yaw) * np.cos(elevation), np.sin(yaw) * np.cos(elevation), np.sin(elevation),
+            ))
+            self.inspection_rolls = sorted(
+                _ADDITIONAL_INSPECTION_ROLLS,
+                key=lambda roll: Rotation.from_euler("x", roll, degrees=True).apply(normal) @ camera_direction,
+            )
+        if not self.inspection_rolls:
+            raise ValueError("missing_face_inspection_views_exhausted")
+        return self.inspection_rolls.pop()
 
     def turn(self, move):
         if move not in self.supported_moves or self.runtime is None or self.runtime.inferred_facelets is None:
@@ -490,7 +557,7 @@ def _motion_facelet_consensus(captures):
 
 
 def run_runtime(
-    scene: Path, *, planner=None, max_steps=20, scripted_planner=False, initial_facelets: str | None = None,
+    scene: Path, *, planner=None, max_steps=DEFAULT_MAX_STEPS, scripted_planner=False, initial_facelets: str | None = None,
 ):
     """Keep one MjData and controller alive across sequential runtime steps.
 
@@ -526,11 +593,13 @@ def run_runtime(
     skills = G2TabletopSkills(
         manifest["mode"], track=callbacks.track, grasp=callbacks.grasp, inspect=callbacks.inspect,
         turn=callbacks.turn, stop_and_reobserve=callbacks.reobserve, place=callbacks.place,
+        inspect_missing_faces=callbacks.inspect_missing_faces,
         supported_moves=callbacks.supported_moves,
     )
     runtime = CubeTaskRuntime(
         planner=planner, executor=skills, task_id=f"g2-tabletop-{manifest['seed']}-{uuid4().hex[:8]}",
         objective="solve_cube", scenario_mode=manifest["mode"], initial_facelets=initial_facelets,
+        inspect_missing_faces=True,
     )
     callbacks.runtime = runtime
     reason = "runtime_step_limit"
@@ -538,9 +607,6 @@ def run_runtime(
     for _ in range(max_steps):
         if runtime.phase is RuntimePhase.COMPLETE:
             reason, status = None, "complete"
-            break
-        if runtime.phase is RuntimePhase.REORIENT:
-            reason = "whole_cube_reorientation_requires_controller_binding"
             break
         if runtime.phase is RuntimePhase.ROTATE:
             next_move = runtime.remaining_moves[0]
@@ -568,7 +634,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--max-steps", type=int, default=20)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS, help="Maximum skill calls (default: %(default)s).")
     parser.add_argument("--scripted-planner", action="store_true", help="Use the explicit integration-check client.")
     parser.add_argument(
         "--initial-facelets",

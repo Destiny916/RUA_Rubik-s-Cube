@@ -75,6 +75,18 @@ def test_planner_rejects_non_string_scenario_mode():
         parse_skill_command(response, context)
 
 
+def test_missing_face_inspection_accepts_only_empty_parameters():
+    context = _context(
+        stage="REORIENT_CUBE", available_skills=("inspect_missing_faces",), expected_cube_move=None,
+    )
+    command = parse_skill_command(json.dumps({"skill": "inspect_missing_faces", "parameters": {}}), context)
+    assert command.skill == "inspect_missing_faces"
+    with pytest.raises(PlannerError):
+        parse_skill_command(
+            json.dumps({"skill": "inspect_missing_faces", "parameters": {"quarter_turns_xyz": [1, 0, 0]}}), context,
+        )
+
+
 def test_planner_requires_runtime_credentials_but_defaults_to_requested_model(monkeypatch):
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)

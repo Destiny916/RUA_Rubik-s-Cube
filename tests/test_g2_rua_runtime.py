@@ -103,6 +103,59 @@ def test_explicit_scripted_client_preserves_the_solver_move():
     assert json.loads(result) == {"skill": "rotate_face", "parameters": {"face": "D", "quarter_turns": 2}}
 
 
+def test_cli_and_runtime_share_the_default_skill_budget(monkeypatch, tmp_path):
+    received = {}
+
+    def run(scene, **options):
+        received.update(options)
+        return {"success": False, "status": "incomplete", "phase": "REORIENT_CUBE", "reason": "test_limit"}
+
+    assert entry.run_runtime.__kwdefaults__["max_steps"] == 40
+    monkeypatch.setattr(entry, "run_runtime", run)
+    monkeypatch.setattr(
+        sys, "argv", ["run_g2_rua_runtime", str(tmp_path / "scene.xml"), "--output", str(tmp_path / "report.json")],
+    )
+    with pytest.raises(SystemExit) as exit_code:
+        entry.main()
+    assert exit_code.value.code == 2
+    assert received["max_steps"] == 40
+
+
+def test_failed_missing_face_restore_does_not_return_observation():
+    callbacks = entry.LiveG2Callbacks(None, None, {}, None)
+    callbacks.evidence["inspection"] = {
+        "unlocked_wrist_observation": {"restored_pose": {}},
+    }
+    callbacks.runtime = SimpleNamespace(accumulated_facelets="?" * 54)
+    callbacks.data = SimpleNamespace(joint=lambda _: SimpleNamespace(qpos=[0.0], qvel=[0.0]))
+
+    def fail_restore(*args, **kwargs):
+        raise ValueError("inspection_restore_unverified")
+
+    callbacks.controller = SimpleNamespace(motion=False, _inspect_view=fail_restore)
+    with pytest.raises(ValueError, match="inspection_restore_unverified"):
+        callbacks.inspect_missing_faces()
+    assert callbacks.evidence["missing_face_inspections"] == []
+
+
+def test_missing_face_scan_rejects_layer_drift_after_restoring():
+    callbacks = entry.LiveG2Callbacks(None, None, {}, None)
+    pose = {"center_world_m": [0.8, 0.0, 0.8], "rotation_world": np.eye(3).tolist()}
+    callbacks.evidence["inspection"] = {"unlocked_wrist_observation": {"restored_pose": pose}}
+    callbacks.runtime = SimpleNamespace(accumulated_facelets="?" * 54)
+    hinge = SimpleNamespace(qpos=[0.0], qvel=[0.0])
+    callbacks.data = SimpleNamespace(joint=lambda _: hinge)
+
+    def drifting_scan(*args, **kwargs):
+        hinge.qpos[0] = 0.03
+        return "?" * 54, pose, 0.0, 0.0
+
+    callbacks.controller = SimpleNamespace(motion=False, _inspect_view=drifting_scan)
+    with pytest.raises(ValueError, match="missing_face_inspection_layer_drift"):
+        callbacks.inspect_missing_faces()
+    assert callbacks.evidence["missing_face_inspections"] == []
+
+
 @pytest.mark.parametrize(
     ("success", "regrasp_error", "loads", "on_table", "hold_state"),
     [
@@ -233,17 +286,26 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         asset_name = {"scene.xml": "wsl-support-scene.xml", "contact-motion.xml": "wsl-continuous-motion.xml"}[scene_name]
     report = entry.run_runtime(Path(asset_dir) / asset_name, scripted_planner=True)
     skills = [step["command"]["skill"] for step in report["steps"]]
-    assert skills[:3] == ["track_cube_until_stable", "grasp_and_stabilize_cube", "inspect_cube_state"]
+    assert skills[:4] == [
+        "track_cube_until_stable", "grasp_and_stabilize_cube", "inspect_cube_state", "inspect_missing_faces",
+    ]
+    assert report["steps"][2]["phase_after"] == "REORIENT_CUBE"
+    assert report["steps"][2]["facelet_status"] == "need_more_faces"
+    assert report["steps"][3]["facelet_status"] == "unique_five_face_completion"
+    additional = report["evidence"]["missing_face_inspections"][0]
+    assert additional["observation_ref"] != report["steps"][2]["observation_ref"]
+    assert additional["restored_center_error_m"] <= 0.004
+    assert additional["restored_rotation_error_rad"] <= math.radians(5.0)
     assert not report["success"]
     if scene_name == "scene.xml":
-        assert skills == [*skills[:3], "rotate_face", "rotate_face"]
-        assert report["steps"][3]["command"]["parameters"] == {"face": "U", "quarter_turns": 1}
-        assert report["steps"][3]["execution"]["completed_move"] == "U"
+        assert skills == [*skills[:4], "rotate_face", "rotate_face"]
+        assert report["steps"][4]["command"]["parameters"] == {"face": "U", "quarter_turns": 1}
+        assert report["steps"][4]["execution"]["completed_move"] == "U"
         assert report["evidence"]["turn"]["success"]
         post = report["evidence"]["post_turn_observation"]
         assert post["observation"]["partial_facelets"] is not None
         assert post["observation_ref"] != report["steps"][2]["observation_ref"]
-        assert report["steps"][4]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
+        assert report["steps"][5]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
         d2 = report["evidence"]["D2_setup"]
         if d2["success"]:
             assert report["held"]
@@ -258,16 +320,17 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
     else:
         assert report["held"]
         assert report["status"] == "incomplete"
-        assert skills == skills[:3]
+        assert skills == skills[:4]
         assert report["phase"] == "ROTATE_FACE"
         assert report["facelet_status"] == "unique_five_face_completion"
         assert report["remaining_moves"][0] == "B2"
         assert report["inferred_facelets"] == report["evidence"]["tracking"]["facelets_urfdlb"]
         assert report["evidence"]["tracking_facelet_consensus"]["known_facelets"] >= 40
         inspection = report["evidence"]["inspection"]["unlocked_wrist_observation"]["inspection"]
-        assert len(inspection["complete_faces"]) == 5
-        assert inspection["known_facelets"] >= 50
-        assert inspection["additional_motion_view"]["return_pose_observation"] in {
+        assert len(inspection["complete_faces"]) < 5
+        assert inspection["known_facelets"] >= 40
+        assert additional["known_facelets"] >= 50
+        assert additional["return_pose_observation"] in {
             "left_wrist_rgbd", "right_wrist_rgbd",
         }
         assert inspection["restored_center_error_m"] <= 0.004

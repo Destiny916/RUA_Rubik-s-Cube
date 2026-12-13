@@ -216,6 +216,10 @@ SKILL_VALIDATORS = {
         "description": "Read visible cube stickers or report that another face is needed.",
         "validate": _expect_empty,
     },
+    "inspect_missing_faces": {
+        "description": "Expose missing cube stickers, capture them, and restore the held cube to its original pose.",
+        "validate": _expect_empty,
+    },
     "grasp_and_stabilize_cube": {
         "description": "Grasp the stable cube and verify it is held.",
         "validate": _expect_empty,

@@ -128,6 +128,7 @@ def _runtime(
     *,
     planner_task_id="solve-runtime-test",
     auto_start=True,
+    inspect_missing_faces=False,
 ):
     planner_outputs = list(planner_outputs)
     executor_results = list(executor_results)
@@ -150,6 +151,7 @@ def _runtime(
         task_id="solve-runtime-test",
         objective="solve_cube",
         scenario_mode="stationary_random",
+        inspect_missing_faces=inspect_missing_faces,
     )
     if auto_start:
         assert runtime.step().phase_after is RuntimePhase.GRASP
@@ -663,10 +665,12 @@ def test_runtime_reorients_merges_five_faces_and_executes_solver_moves_one_at_a_
     assert first.command.skill == "inspect_cube_state"
     assert first.phase_after is RuntimePhase.REORIENT
     assert first.facelet_status == "need_more_faces"
+    assert planner.contexts[-1].available_skills == ("inspect_cube_state", "stop_and_reobserve")
 
     second = runtime.step()
     assert second.command.skill == "reorient_cube"
     assert second.phase_after is RuntimePhase.OBSERVE
+    assert planner.contexts[-1].available_skills == ("reorient_cube", "stop_and_reobserve")
 
     third = runtime.step()
     assert third.command.skill == "inspect_cube_state"
@@ -690,6 +694,79 @@ def test_runtime_reorients_merges_five_faces_and_executes_solver_moves_one_at_a_
     assert finish.phase_after is RuntimePhase.COMPLETE
     assert len(executor.commands) == len(outputs) + 2
     assert all(step.sequence_id == index for index, step in enumerate(runtime.history, start=1))
+
+
+def test_runtime_inspects_missing_faces_before_generating_solver_moves():
+    scramble = prepare_scramble(seed=7331, move_count=5)
+    first = _hide_faces(scramble.facelets, ("U", "L"))
+    fresh = "?" * 36 + scramble.facelets[36:45] + "?" * 9
+    runtime, planner, executor = _runtime(
+        [_response("inspect_cube_state"), _response("inspect_missing_faces")],
+        [
+            _ok("cube_state_observed", facelet_observation=_vision(first)),
+            _ok("cube_state_observed", facelet_observation=_vision(fresh), held=True, held_target_id="cube-1"),
+        ],
+        inspect_missing_faces=True,
+    )
+
+    assert runtime.step().phase_after is RuntimePhase.REORIENT
+    assert runtime.inferred_facelets is None
+    assert runtime.remaining_moves == ()
+    step = runtime.step()
+
+    assert step.phase_after is RuntimePhase.ROTATE
+    assert step.facelet_status == "unique_five_face_completion"
+    assert runtime.inferred_facelets == scramble.facelets
+    assert runtime.remaining_moves == solve_facelets(scramble.facelets).moves
+    context = planner.contexts[-1]
+    assert context.available_skills == ("inspect_missing_faces", "stop_and_reobserve")
+    assert context.observation["incomplete_faces"] == ["U", "L"]
+    assert context.observation["known_facelets"] == 36
+    assert context.expected_cube_move is None
+    assert [command.skill for command in executor.commands][-2:] == ["inspect_cube_state", "inspect_missing_faces"]
+
+
+@pytest.mark.parametrize("failure", ("not_held", "wrong_target", "missing_hold", "missing_image", "missing_ref", "replayed_ref", "restore_failed", "conflict"))
+def test_runtime_rejects_unverified_missing_face_inspection(failure):
+    scramble = prepare_scramble(seed=7331, move_count=5)
+    first = _hide_faces(scramble.facelets, ("U", "L"))
+    fresh = "?" * 36 + scramble.facelets[36:45] + "?" * 9
+    values = {
+        "success": True, "postcondition": "cube_state_observed", "facelet_observation": _vision(fresh),
+        "held": True, "held_target_id": "cube-1", "observation_ref": "fallback-frame",
+    }
+    if failure == "not_held":
+        values["held"] = False
+    elif failure == "wrong_target":
+        values["held_target_id"] = "other-cube"
+    elif failure == "missing_hold":
+        values["held"] = None
+    elif failure == "missing_image":
+        values["facelet_observation"] = None
+    elif failure == "missing_ref":
+        values["observation_ref"] = None
+    elif failure == "replayed_ref":
+        values["observation_ref"] = "first-frame"
+    elif failure == "restore_failed":
+        values.update(success=False, error="inspection_restore_unverified")
+    else:
+        values["facelet_observation"] = _vision(fresh[:9] + "U" * 9 + fresh[18:])
+    runtime, _, _ = _runtime(
+        [_response("inspect_cube_state"), _response("inspect_missing_faces")],
+        [
+            _ok("cube_state_observed", facelet_observation=_vision(first), observation_ref="first-frame"),
+            SkillExecutionResult(**values),
+        ],
+        inspect_missing_faces=True,
+    )
+    assert runtime.step().phase_after is RuntimePhase.REORIENT
+
+    step = runtime.step()
+
+    assert step.phase_after is RuntimePhase.RECOVERY
+    assert runtime.inferred_facelets is None
+    assert runtime.remaining_moves == ()
+    assert runtime.accumulated_facelets == "?" * 54
 
 
 def test_runtime_passes_current_structured_observation_to_planner():

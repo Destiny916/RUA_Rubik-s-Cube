@@ -117,6 +117,36 @@ def test_runtime_gates_each_callback_and_keeps_unexecuted_moves():
     assert controller.calls == ["track", ("grasp", "tracking-frame-12"), "inspect", ("turn", "U")]
 
 
+@pytest.mark.parametrize("parameters", ({}, {"roll_degrees": -75.0}))
+def test_missing_face_callback_requires_hold_and_empty_parameters(parameters):
+    controller = ScriptedController()
+    calls = []
+
+    def inspect_missing():
+        calls.append("missing")
+        return controller.during_inspection
+
+    skills = G2TabletopSkills(
+        "stationary_random", track=controller.track, grasp=controller.grasp, inspect=controller.inspect,
+        turn=controller.turn, inspect_missing_faces=inspect_missing,
+    )
+    command = SkillCommand("tabletop-sim", "inspect_missing_faces", parameters)
+    assert not skills.execute(command).success
+    assert calls == []
+    assert skills.execute(SkillCommand("tabletop-sim", *TRACK)).success
+    assert skills.execute(SkillCommand("tabletop-sim", *GRASP)).success
+
+    result = skills.execute(command)
+
+    assert result.success is (not parameters)
+    assert calls == ([] if parameters else ["missing"])
+    if not parameters:
+        assert result.postcondition == "cube_state_observed"
+        assert result.held is True
+        assert result.held_target_id == "tabletop-cube"
+        assert result.observation_ref == "held-frame-3"
+
+
 @pytest.mark.parametrize("held", [False, True, None])
 def test_failed_turn_updates_verified_hold_without_consuming_move(held):
     class TurnFailure(ScriptedController):

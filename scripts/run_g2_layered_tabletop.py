@@ -266,7 +266,7 @@ class HeldCubeInspection(LowerLayerHandoff):
         self.tabletop_facelets = tabletop_facelets
         self.motion_facelets = motion_facelets
 
-    def _read_unlocked_cube(self, data, start, advance):
+    def _read_unlocked_cube(self, data, start, advance, *, defer_extra_view=False):
         command = start.copy()
 
         def move(label, duration, goal):
@@ -286,23 +286,27 @@ class HeldCubeInspection(LowerLayerHandoff):
         if self.motion_facelets is not None:
             combined = self._merge_view(combined, self.motion_facelets)
         additional = None
-        if not self.motion:
-            second, _, displacement, angle = self._inspect_view(
+        if not defer_extra_view and not self.motion:
+            second, restored, displacement, angle = self._inspect_view(
                 data, command, move, restored, initial_view, -75.0, (0.0, 0.03, 0.03),
                 phase="inspection_bottom", travel=3.0, right_camera_angles=(-120.0, 32.0),
             )
             combined = self._merge_view(combined, second)
-        elif self.motion_facelets is not None and len(self._complete_faces(combined)) < 5:
+        elif not defer_extra_view and self.motion_facelets is not None and len(self._complete_faces(combined)) < 5:
             additional, displacement, angle = self._inspect_motion_additional_view(
                 data, command, move, initial_view, combined,
             )
             combined = additional["combined_facelets"]
+            restored = additional["restored_pose"]
         complete_faces = [face for index, face in enumerate(FACES) if "?" not in combined[index * 9 : index * 9 + 9]]
         cube_state = None
         inference_status = "need_more_faces"
         if len(complete_faces) == 6:
-            cube_state = combined
-            inference_status = "complete_state_observed"
+            if validate_facelets(combined):
+                cube_state = combined
+                inference_status = "complete_state_observed"
+            else:
+                inference_status = "invalid_cube_state"
         elif len(complete_faces) == 5:
             inference = infer_from_five_complete_faces(combined)
             inference_status = f"five_face_{inference.status.value}"
@@ -311,6 +315,7 @@ class HeldCubeInspection(LowerLayerHandoff):
         solution = solve_facelets(cube_state) if cube_state is not None else None
         return {
             **initial_view,
+            "restored_pose": restored,
             "inspection": {
                 "tabletop_facelets": self.tabletop_facelets,
                 "complete_faces": complete_faces,
@@ -405,9 +410,7 @@ class HeldCubeInspection(LowerLayerHandoff):
             mujoco.mj_forward(model, data)
             views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
             fresh = sticker_decoder.decode_multiview(views)
-            if fresh.partial_facelets is None:
-                raise ValueError(fresh.reason or "additional_motion_view_unavailable")
-            combined = self._merge_view(combined, fresh.partial_facelets)
+            fresh_time = float(data.time)
             move("additional_view_right_return", 1.4, left_target)
 
             restored_read = read(data)
@@ -450,8 +453,6 @@ class HeldCubeInspection(LowerLayerHandoff):
                 if final.cube_center_world is None or final.cube_rotation_world is None:
                     raise ValueError(final.reason or "final_rgbd_pose_unavailable")
                 final_view_label = "right_wrist_rgbd"
-                if final.partial_facelets is not None:
-                    combined = self._merge_view(combined, final.partial_facelets)
 
         final_carry = self._carry_observation(final)
         reference_center = np.asarray(initial_view["center_world_m"])
@@ -461,10 +462,19 @@ class HeldCubeInspection(LowerLayerHandoff):
         angle = float(Rotation.from_matrix(delta).magnitude())
         if hold["left_only_samples"] != hold["samples"] or displacement > 0.004 or angle > math.radians(5.0):
             raise ValueError("additional_motion_view_restore_unverified")
+        if fresh.partial_facelets is None:
+            raise ValueError(fresh.reason or "additional_motion_view_unavailable")
+        partial = fresh.partial_facelets
+        if final_view_label == "right_wrist_rgbd" and final.partial_facelets is not None:
+            partial = self._merge_view(partial, final.partial_facelets)
+        combined = self._merge_view(combined, partial)
         return {
             "combined_facelets": combined,
+            "partial_facelets": partial,
+            "restored_pose": final_carry,
             "report": {
                 "partial_facelets": fresh.partial_facelets,
+                "capture_time_s": fresh_time,
                 "known_facelets": 54 - combined.count("?"),
                 "restored_center_error_m": displacement,
                 "restored_rotation_error_rad": angle,

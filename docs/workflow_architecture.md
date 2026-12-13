@@ -65,7 +65,7 @@
 - **物理目标信息是必需的**，包含魔方在桌面坐标系的位置、朝向、速度和跟踪置信度。无论用户是否提供魔方颜色状态，机器人都必须通过视觉确认抓取位置和静止状态。
 - **魔方贴纸状态是可选输入**。调用方可以用 `CubeTaskRuntime(initial_facelets=...)` 提供标准 3×3 的 54 格 URFDLB 状态。初始化时校验合法性并求解，确认抓到同一静止目标后才使用该状态。每个转面仍需用新 RGB-D 面片验证。恢复或重抓之后重新读面。
 - 求解任务没有外部状态时，调度器可请求 `inspect_cube_state`。`cube_facelets_vision.py` 输出 canonical partial facelet 串。`rua_runtime.py` 按 canonical facelet index 合并读数，五面完整时调用 `rubik_partial.py`，只接受与第六面已有读数一致的唯一合法补全。
-- 视觉结果为 `needs_reorient`、面方向有歧义或五面补全无唯一解时，mock runtime 安排 `reorient_cube` 后请求新 observation，不让 LLM 补猜颜色。实际相机采集、相机运动补偿、重定向后的 canonical 坐标更新和重拍执行尚待接入。
+- 视觉结果为 `needs_reorient`、完整面不足五个或五面补全无唯一解时，G2 仿真入口提供 `inspect_missing_faces`。该技能在左手持续支撑下改变整体观察姿态，读取新双腕 RGB-D 并返回原工作姿态，回位检查通过后才提交 canonical 面片。runtime 合并读数并重新检验唯一合法补全。通用 runtime 默认仍提供带离散角参数的 `reorient_cube`，接入 G2 时显式启用补拍技能。
 
 图像可以和结构化观察结果一起提供给 LLM。目标检测、位姿估计、静止许可和魔方状态合法性都必须有可验证的程序化结果，不能只依赖图像文本描述。
 
@@ -116,6 +116,7 @@ TASK_RECEIVED
 | --- | --- | --- | --- |
 | `track_cube_until_stable` | 在桌面上发现并连续跟踪魔方，静止许可成立后锁定目标 | 场景模式、图像流、工作空间 | 稳定位姿、速度、置信度和稳定时间 |
 | `inspect_cube_state` | 读取可见贴纸并计算状态，或按需执行多视角观察 | 目标 ID、相机图像、面朝向约定 | 54 格状态、置信度、合法性结果或需补拍的面 |
+| `inspect_missing_faces` | 根据缺失格补拍，验证持件并恢复原工作姿态 | 空参数，轨迹由技能内部规划 | 新 canonical 面片、唯一观察引用和回位位姿 |
 | `grasp_and_stabilize_cube` | 根据视觉定位接近、夹紧并固定魔方 | 稳定目标位姿、抓取姿态约束 | 夹爪状态、保持稳定性、估计魔方位姿 |
 | `reorient_cube` | 旋转整颗魔方以调整观察或操作朝向 | 目标整体朝向或离散旋转角 | 新整体朝向及验证观察 |
 | `rotate_face` | 相对其他层转动一个指定面，用于执行求解器面转步骤 | U/R/F/D/L/B、方向、90°/180° | 实际面转、更新后状态及成功/失败结果 |

@@ -89,6 +89,7 @@ _POSTCONDITIONS = {
     "grasp_and_stabilize_cube": "cube_held_stable",
     "regrasp": "cube_regrasped",
     "inspect_cube_state": "cube_state_observed",
+    "inspect_missing_faces": "cube_state_observed",
     "reorient_cube": "cube_reoriented",
     "rotate_face": "move_applied",
     "place_and_release_cube": "cube_released",
@@ -114,6 +115,7 @@ class CubeTaskRuntime:
         objective: str,
         scenario_mode: str,
         initial_facelets: str | None = None,
+        inspect_missing_faces: bool = False,
         minimum_stable_duration_s: float = 0.8,
         minimum_target_confidence: float = 0.25,
         maximum_linear_speed_m_s: float = 0.01,
@@ -135,6 +137,7 @@ class CubeTaskRuntime:
         self.task_id = task_id
         self.objective = objective
         self.scenario_mode = scenario_mode
+        self._inspect_missing_faces = inspect_missing_faces
         self.minimum_stable_duration_s = minimum_stable_duration_s
         self.minimum_target_confidence = minimum_target_confidence
         self.maximum_linear_speed_m_s = maximum_linear_speed_m_s
@@ -300,13 +303,16 @@ class CubeTaskRuntime:
             return step
 
         expected_move = self._remaining_moves[0] if self.phase is RuntimePhase.ROTATE else None
+        available_skills = _AVAILABLE_SKILLS[self.phase]
+        if self._inspect_missing_faces and self.phase is RuntimePhase.REORIENT:
+            available_skills = ("inspect_missing_faces", "stop_and_reobserve")
         context = PlannerContext(
             task_id=self.task_id,
             objective=self.objective,
             stage=self.phase.value,
             scenario_mode=self.scenario_mode,
             observation=self._planner_observation(),
-            available_skills=_AVAILABLE_SKILLS[self.phase],
+            available_skills=available_skills,
             expected_cube_move=expected_move,
         )
 
@@ -485,11 +491,17 @@ class CubeTaskRuntime:
             self._reset_observation_and_solution()
             self._facelet_status = "awaiting_fresh_observation_after_regrasp"
             self.phase = RuntimePhase.OBSERVE
-        elif command.skill == "inspect_cube_state":
+        elif command.skill in {"inspect_cube_state", "inspect_missing_faces"}:
             if not self._held:
                 self._enter_recovery("cube-state inspection requires a verified held cube")
                 return
-            if execution.facelet_observation is None:
+            if command.skill == "inspect_missing_faces" and (
+                execution.facelet_observation is None
+                or execution.held is not True
+                or execution.held_target_id != self._held_target_id
+            ):
+                self._enter_recovery("missing-face inspection requires a fresh observation of the held target")
+            elif execution.facelet_observation is None:
                 self._facelet_status = "awaiting_observation"
             else:
                 self.submit_facelet_observation(
@@ -731,6 +743,9 @@ class CubeTaskRuntime:
             **self._latest_observation,
             "facelet_status": self._facelet_status,
             "known_facelets": sum(sticker != "?" for sticker in self._facelets),
+            "incomplete_faces": [
+                face for index, face in enumerate(FACES) if "?" in self._facelets[index * 9 : index * 9 + 9]
+            ],
             "remaining_solver_moves": len(self._remaining_moves),
             "cube_state_ready": self._inferred_facelets is not None,
             "target_stable": self._stable_target_id is not None,

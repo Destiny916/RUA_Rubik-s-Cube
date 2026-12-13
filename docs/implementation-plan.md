@@ -96,10 +96,10 @@ GitHub [EVA-CLIENT](https://github.com/Noietch/EVA-CLIENT/tree/main/examples/har
 - 后续需做实体/目标相机的颜色与外参标定、机械臂运动补偿、跨多次重定向的物理观测融合和硬件读面适配。当前 table-plane 输入只约束中心高度，少面时的完整几何中心解仍有限。
 - 对颜色空间做 camera white balance/lighting calibration，最终输出 `face_id`、orientation、九格颜色、每格置信和整面质量，并连接到 `rubik_partial.py`。
 - `rubik_partial.py` 已接受 canonical 54 格状态中恰好一个完整未知面，校验已知固定中心和剩余颜色数后枚举未知面其余八格，并由状态合法性检查筛选。仅唯一候选才返回 `unique`。测试覆盖六种缺面、三个合法打乱、多解和无解。
-- RGB-D 解码输出方向规范化的 partial facelets。`rua_runtime.py` 将 canonical 结果按格合并，只在五面完整且第六面完全未知时调用唯一补全；冲突或技能结果不符时进入受限重观测。相机运动补偿、细粒度格置信融合、重定位后的 canonical 坐标更新和实际补拍执行仍未接入。
+- RGB-D 解码输出方向规范化的 partial facelets。`rua_runtime.py` 将 canonical 结果按格合并，五面完整时调用与第六面已有读数一致的唯一补全，冲突或技能结果不符时进入受限重观测。G2 仿真入口已连接持件补拍和回位验证。细粒度格置信融合与实体相机补拍仍待验证。
 - 统一采用经过标定的正常照明。记录颜色校准参数、相机白平衡和桌面光照配置。低于置信阈值时停止 decode，调整观察姿态并重读，不编造格色。
 - 规范 U/R/F/D/L/B 面绕向和相邻格拓扑。将 5 面识别结果映射为 cubie partial assignment。用剩余中心颜色判定缺面色，再枚举 corner/edge cubie 完整候选并执行六色计数、角 twist sum、棱 flip sum、corner/edge permutation parity 检查。
-- 如果约束给出零解或多解，输出 `uncertain`，由 LLM 阶段调度器调用预定义的 `reorient_cube` 技能，让机械臂把魔方翻转到可见第六面。读取后按记录的姿态变换映射面方向，再调用 `restore_cube_pose` 将魔方送回约定工作位并确认没有滑动或转面漂移。
+- 如果完整面不足五个或约束给出零解、多解，由 LLM 阶段调度器调用 `inspect_missing_faces`。G2 技能内部执行有界整体转动、双腕 RGB-D 补拍和恢复原工作姿态，持续检查左手支撑、碰撞、桌面接触及层漂移。新位姿的回位误差小于 4 mm 和 5° 后才提交面片，再由状态解析器合并并判断唯一合法补全。
 - 机器人恢复工作位后重读可见面并合并此前观测。状态解析器输出唯一合法的完整 `54 facelets`、置信度和合法性报告。面方向、朝向或格色仍有不确定时继续请求补拍，不让 LLM 凭语言补色。
 - LLM 接收结构化颜色、朝向、置信度及状态合法性结果，负责选择“接受唯一补全”“触发补拍”或“进入求解”阶段。第六面补全和合法性判断由确定性状态解析器完成。
 - 每次启动场景前，从 solved cube 应用标准面转序列生成 scramble，并在构建机器人场景前校验中心面、每色九格、角块/棱块唯一性、角扭转和棱翻转总和以及两类置换奇偶性。随机状态非法时不创建场景。

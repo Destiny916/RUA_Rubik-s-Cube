@@ -45,6 +45,7 @@ class G2TabletopSkills:
         turn: Callable[[str], TurnEvidence],
         stop_and_reobserve: Callable[[], WristFacelets] | None = None,
         place: Callable[[], dict] | None = None,
+        inspect_missing_faces: Callable[[], WristFacelets] | None = None,
         supported_moves: Collection[str] = ("U",),
     ):
         self.scenario_mode = scenario_mode
@@ -52,6 +53,7 @@ class G2TabletopSkills:
         self._track = track
         self._grasp = grasp
         self._inspect = inspect
+        self._inspect_missing_faces = inspect_missing_faces
         self._turn = turn
         self._reobserve = stop_and_reobserve
         self._place = place
@@ -67,6 +69,10 @@ class G2TabletopSkills:
             return self._grasp_target()
         if skill == "inspect_cube_state":
             return self._observe(self._inspect, "cube_state_observed")
+        if skill == "inspect_missing_faces" and self._inspect_missing_faces is not None:
+            if command.parameters:
+                return _failed("missing_face_inspection_does_not_accept_parameters")
+            return self._observe(self._inspect_missing_faces, "cube_state_observed")
         if skill == "rotate_face":
             return self._rotate_face(command.parameters)
         if skill == "stop_and_reobserve" and self._reobserve is not None:
