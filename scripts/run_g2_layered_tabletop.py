@@ -709,16 +709,19 @@ class TabletopTurn(LowerLayerHandoff):
         return pregrasp, path
 
 
-def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
-    scene = _fixture_tree(scene_path, keep_free_joint=True)
+def build_layered_tabletop(scene_path: Path, *, active_face: str = "U") -> mujoco.MjModel:
+    scene = _fixture_tree(scene_path, keep_free_joint=True, active_face=active_face)
     # The detent keeps the layer aligned during transport. A turn controller
     # can release this constraint while the cube is supported by the hands.
-    equality = scene.getroot().find("equality")
+    root = scene.getroot()
+    equality = root.find("equality")
+    if equality is None:
+        equality = ET.SubElement(root, "equality")
     ET.SubElement(
-        equality, "joint", name=LAYER_LOCK, joint1=HINGE_NAME,
+        equality, "joint", name=LAYER_LOCK, joint1=f"passive_{active_face}",
         polycoef="0 0 0 0 0", solref="0.003 1",
     )
-    model = mujoco.MjModel.from_xml_string(ET.tostring(scene.getroot(), encoding="unicode"))
+    model = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
     configure_gripper_dynamics(model)
     return model
 

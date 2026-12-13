@@ -43,8 +43,14 @@ IK_SEEDS = {
 }
 
 
-def _fixture_tree(scene_path: Path, *, keep_free_joint: bool = False) -> ET.ElementTree:
-    """Build a passive hinge from the stickered G2 tabletop scene."""
+def _fixture_tree(scene_path: Path, *, keep_free_joint: bool = False, active_face: str = "U") -> ET.ElementTree:
+    """Split the stickered G2 cube into its core and one passive turning layer."""
+    if active_face not in FACE_NORMALS:
+        raise ValueError(f"unsupported passive layer: {active_face}")
+    normal = FACE_NORMALS[active_face]
+    axis_index = next(index for index, component in enumerate(normal) if component != 0)
+    direction = normal[axis_index]
+
     scene = ET.parse(scene_path)
     cube = scene.find(".//body[@name='rubiks_cube']")
     if cube is None:
@@ -56,22 +62,37 @@ def _fixture_tree(scene_path: Path, *, keep_free_joint: bool = False) -> ET.Elem
     if not keep_free_joint:
         cube.remove(freejoint)
         cube.set("pos", " ".join(map(str, FIXTURE_CENTER_M)))
-    base.set("pos", "0 0 -0.009166667")
-    base.set("size", "0.0275 0.0275 0.018333333")
+    core_position = [0.0, 0.0, 0.0]
+    core_position[axis_index] = -direction * 0.009166667
+    core_size = [0.0275, 0.0275, 0.0275]
+    core_size[axis_index] = 0.018333333
+    base.set("pos", " ".join(map(str, core_position)))
+    base.set("size", " ".join(map(str, core_size)))
     layer = ET.SubElement(cube, "body", {"name": "passive_layer"})
     ET.SubElement(
         layer, "joint",
-        {"name": HINGE_NAME, "type": "hinge", "axis": "0 0 1", "damping": ".002", "frictionloss": ".0015"},
+        {
+            "name": f"passive_{active_face}", "type": "hinge", "axis": " ".join(map(str, normal)),
+            "damping": ".002", "frictionloss": ".0015",
+        },
     )
+    layer_position = [0.0, 0.0, 0.0]
+    layer_position[axis_index] = direction * 0.01875
+    layer_size = [0.0275, 0.0275, 0.0275]
+    layer_size[axis_index] = 0.00875
     ET.SubElement(
         layer, "geom",
         {
-            "name": "layer_contact", "type": "box", "pos": "0 0 .01875", "size": ".0275 .0275 .00875",
+            "name": "layer_contact", "type": "box",
+            "pos": " ".join(map(str, layer_position)), "size": " ".join(map(str, layer_size)),
             "mass": ".022", "friction": "1 .01 .01", "rgba": ".04 .04 .04 1",
         },
     )
     for sticker in list(cube.findall("geom")):
-        if sticker.get("name", "").startswith("sticker_") and float(sticker.get("pos").split()[2]) >= 0.018:
+        if not sticker.get("name", "").startswith("sticker_"):
+            continue
+        layer_coordinate = direction * float(sticker.get("pos").split()[axis_index])
+        if layer_coordinate > PITCH_M / 2:
             cube.remove(sticker)
             layer.append(sticker)
 

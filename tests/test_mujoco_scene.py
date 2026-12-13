@@ -6,12 +6,13 @@ import pytest
 from PIL import Image
 
 from cube_kinematics import KinematicCube
+from cube_pose import FACE_NORMALS
 from cube_vision import RGBDCubeDetector, StableCubeTracker
 from scripts.compare_g2_grasp_contact import _load_motion_checkpoint
 from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
 from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
 from scripts.run_g2_contact_turn import HINGE_NAME, build_fixture, measure_facelets
-from scripts.run_g2_layered_tabletop import _check_supplied_facelets, run_trial
+from scripts.run_g2_layered_tabletop import LAYER_LOCK, _check_supplied_facelets, build_layered_tabletop, run_trial
 from scripts.run_mujoco_scenario import run_scenario
 
 
@@ -67,6 +68,39 @@ def test_passive_turn_fixture_maps_stickers_to_the_correct_layer(tmp_path):
         data.qpos[model.jnt_qposadr[hinge]] = angle
         mujoco.mj_forward(model, data)
         expected = KinematicCube.from_facelets(manifest["facelets_urfdlb"]).apply_move(move)
+        assert measure_facelets(model, data) == expected.facelets
+
+
+@pytest.mark.parametrize(("face", "normal"), FACE_NORMALS.items())
+def test_free_tabletop_cube_can_split_off_each_face(tmp_path, face, normal):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    scene = tmp_path / "scene.xml"
+    manifest = create_scene(
+        robot, scene, mode="stationary_random", seed=41,
+        table_center=(0.9, 0.0, 0.69), cube_region=DEFAULT_CUBE_REGION,
+    )
+    model = build_layered_tabletop(scene, active_face=face)
+    data = mujoco.MjData(model)
+    hinge = model.joint(f"passive_{face}")
+    lock = model.equality(LAYER_LOCK).id
+    assert model.eq_obj1id[lock] == hinge.id
+    assert data.eq_active[lock]
+    assert hinge.id not in model.actuator_trnid[:, 0]
+    assert model.joint("rubiks_cube_free").type[0] == mujoco.mjtJoint.mjJNT_FREE
+    np.testing.assert_allclose(hinge.axis, normal)
+    assert sum(
+        model.geom(i).name.startswith("sticker_")
+        for i in np.flatnonzero(model.geom_bodyid == model.body("passive_layer").id)
+    ) == 21
+    mujoco.mj_forward(model, data)
+    assert measure_facelets(model, data) == manifest["facelets_urfdlb"]
+
+    data.eq_active[lock] = False
+    for suffix, angle in (("", -np.pi / 2), ("'", np.pi / 2), ("2", -np.pi)):
+        data.qpos[hinge.qposadr[0]] = angle
+        mujoco.mj_forward(model, data)
+        expected = KinematicCube.from_facelets(manifest["facelets_urfdlb"]).apply_move(face + suffix)
         assert measure_facelets(model, data) == expected.facelets
 
 

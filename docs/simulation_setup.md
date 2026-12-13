@@ -309,6 +309,12 @@ $facelets = "BDRRUUUFDLRUURURRULLFLFLBUFRBDDDBLFLDDBRLBBLUFBRFBFFDD"
 
 确定性求解器对单次面转打乱直接返回对应的逆转。测试覆盖六面各三个转法，Windows 与 WSL 各通过 286 项 pytest。将 `U'` 作为单次打乱生成静止 seed 41 后，求解器只输出 `U`。两个主机上默认低位交接视角都缺少第二个可定向的面，试验停在左手交接前。
 
+## 自由魔方的被动转层轴
+
+`build_layered_tabletop(scene, active_face=...)` 在加载时指定 URFDLB 中的一个转层。魔方保留自由关节，选中的外层包含 21 张贴纸和一个无执行器的铰链。建模测试释放定位约束后直接设置铰链角度，核对六面各自的正转、逆转和半转，所得 54 格均与逻辑转动一致。
+
+Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面、转后视觉复核与放置在两端均回归通过。当前双臂闭环使用 `U` 轨迹。运行中换层、其他面的抓持姿态和连续转面仍待接入。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。
