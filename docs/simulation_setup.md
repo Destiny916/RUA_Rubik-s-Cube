@@ -294,6 +294,19 @@ Windows 与 WSL Ubuntu 24.04.5 EGL 均完成张爪和退让。两端张爪期间
 
 四次连续仿真读到的面片均与仿真参考状态一致。贴纸中心受遮挡时，采样在同一网格和深度平面内扩展，仅接受一致的颜色。静止场景在第一次持件补拍时多取一帧，两端均完整读取 U、F、D、L、B。程序唯一补全 R 面并由确定性求解器给出同一组 22 步，首步为 U。运动场景已完整读取 U、R、B，并读到 F 面 6 格，仍报告 `need_more_faces`。这是读面与解法生成的验证，仍需从该视觉状态执行连续求解。两端各通过 267 项 pytest。
 
+## 使用调用方提供的状态执行首个 U
+
+场景生成器的 `--initial-facelets` 在写入 MJCF 和 manifest 前校验标准 54 格 URFDLB 状态。默认仍由种子生成合法打乱，种子也控制桌面位置和场景运动。
+
+```powershell
+$facelets = "BDRRUUUFDLRUURURRULLFLFLBUFRBDDDBLFLDDBRLBBLUFBRFBFFDD"
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\scene.xml" --turn-u --initial-facelets $facelets --place-after-turn --output "$build\supplied_state_place.json"
+```
+
+调用方给出完整状态时，这个单步试验要求确定性求解器的下一步为 `U`。抓取和交接后先读取新的腕部 RGB-D，观测到的格色必须与提供的状态一致。转面后再用新帧复核变化，报告包含状态来源、解法队列、转前和转后读数。静止 seed 41 在 Windows 与 WSL Ubuntu 24.04.5 EGL 均通过。转前各核对 15 格，右手接触驱动约 −90.93° 的 U，转后各读到 18 格并通过验收，两端都完成放置。
+
+运动后停止 seed 123 的原打乱仍通过 `--turn-u` 回归。换用上述状态生成运动场景时，左腕在预抓取位置无法从当前相机视角解出两个已定向的面，交接停止。静止场景若先执行完整持件补拍，之后的转面轨迹也仍需调试。Windows 和 WSL 均通过 269 项 pytest。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。

@@ -481,9 +481,10 @@ MOTION_TURN_WSL_PREGRASP_SEED_RAD = np.array([
 class TabletopTurn(LowerLayerHandoff):
     """Follow the visual handoff with one contact-driven U in the same simulation."""
 
-    def __init__(self, pickup, *, motion=False, place=False):
+    def __init__(self, pickup, *, motion=False, place=False, initial_facelets=None):
         super().__init__(pickup, motion=motion)
         self.place = place
+        self.initial_facelets = initial_facelets
         self.right_tips = {geom for geom, index in self.tip_index.items() if index >= 2}
         self.turn_in_progress = False
 
@@ -510,7 +511,9 @@ class TabletopTurn(LowerLayerHandoff):
         observation = super()._read_unlocked_cube(data, start, move)
         model = self.model
         pickup = self.pickup
-        before = measure_facelets(model, data)
+        before = self.initial_facelets
+        if before is None:
+            before = measure_facelets(model, data)
         target = command.copy()
         workcell_center = MOTION_TURN_CENTER_M if self.motion else TURN_CENTER_M
         target[self.left_qpos] = self._plan_turn_support(data, observation) if self.motion else TURN_LEFT_HOLD_RAD
@@ -523,6 +526,8 @@ class TabletopTurn(LowerLayerHandoff):
         visual_pose = RGBDFaceletDecoder().decode_multiview(frames, cube_center_hint_world=workcell_center)
         if visual_pose.cube_center_world is None or visual_pose.cube_rotation_world is None:
             raise ValueError(visual_pose.reason or "pre_turn_pose_unavailable")
+        if self.initial_facelets is not None:
+            _check_supplied_facelets(self.initial_facelets, visual_pose.partial_facelets)
         center = np.asarray(visual_pose.cube_center_world)
         rotation = np.asarray(visual_pose.cube_rotation_world)
         pregrasp, path = self._plan_turn(data, center, rotation)
@@ -570,6 +575,8 @@ class TabletopTurn(LowerLayerHandoff):
         expected = KinematicCube.from_facelets(before).apply_move("U").facelets
         turn_result = {
             "move": "U", "angle_rad": measured, "pre_turn_center_world_m": visual_pose.cube_center_world,
+            "pre_turn_observed_facelets": visual_pose.partial_facelets,
+            "pre_turn_state_source": "supplied" if self.initial_facelets is not None else "simulation_geometry",
             "expected_facelets": expected, "post_turn_vision": vision,
             "success": (
                 abs(measured + math.pi / 2) < 0.035 and abs(float(data.qvel[hinge.dofadr[0]])) < 0.04
@@ -716,14 +723,27 @@ def build_layered_tabletop(scene_path: Path) -> mujoco.MjModel:
     return model
 
 
+def _check_supplied_facelets(supplied: str, observed: str | None) -> None:
+    if observed is None or all(sticker == "?" for sticker in observed):
+        raise ValueError("pre_turn_facelets_unavailable")
+    if any(actual not in ("?", target) for actual, target in zip(observed, supplied, strict=True)):
+        raise ValueError("pre_turn_vision_disagrees_with_supplied_state")
+
+
 def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
     turn_u: bool = False, place_after_turn: bool = False, inspect_held: bool = False,
+    initial_facelets: str | None = None,
 ) -> dict:
     if inspect_held and (turn_u or lower_layer):
         raise ValueError("inspection requires its own trial")
     if place_after_turn and not turn_u:
         raise ValueError("placement requires the contact-turn trial")
+    if initial_facelets is not None and not turn_u:
+        raise ValueError("initial facelets require the contact-turn trial")
+    solution = solve_facelets(initial_facelets) if initial_facelets is not None else None
+    if solution is not None and solution.moves[:1] != ("U",):
+        raise ValueError("the supplied cube's next solver move must be U for this trial")
     manifest = json.loads(scene.with_suffix(".json").read_text(encoding="utf-8"))
     if not validate_facelets(manifest["facelets_urfdlb"]):
         raise ValueError("the scene manifest must describe a legal cube")
@@ -742,6 +762,8 @@ def run_trial(
         "mode": manifest["mode"], "seed": manifest["seed"],
         "settled_time_s": stopped_time, "tracking": scenario["observations"],
     }
+    if solution is not None:
+        report["solver_moves"] = solution.moves
     try:
         center, rotation, reference = _target_pose(scenario)
         motion = manifest["mode"] == "motion_then_stop"
@@ -753,7 +775,7 @@ def run_trial(
     if preferred_observation is None:
         preferred_observation = "higher_wide" if motion else "nominal"
     if turn_u:
-        handoff = TabletopTurn(pickup, motion=motion, place=place_after_turn)
+        handoff = TabletopTurn(pickup, motion=motion, place=place_after_turn, initial_facelets=initial_facelets)
     elif inspect_held:
         # Capture the stopped cube before grasp occludes its side stickers.
         with mujoco.Renderer(model, width=640, height=480) as renderer:
@@ -815,6 +837,10 @@ def main() -> None:
     parser.add_argument("--turn-u", action="store_true", help="Continue the lower-layer handoff with one U turn.")
     parser.add_argument("--inspect-held", action="store_true", help="Read another view and verify pose restoration.")
     parser.add_argument("--place-after-turn", action="store_true", help="Put the verified cube down after turning.")
+    parser.add_argument(
+        "--initial-facelets",
+        help="Use the supplied legal URFDLB state if its first solver move is U and wrist images agree.",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.inspect_held and (args.turn_u or args.lower_layer):
@@ -823,10 +849,16 @@ def main() -> None:
         parser.error("the lower-layer and turn trials use their own observation poses")
     if args.place_after_turn and not args.turn_u:
         parser.error("--place-after-turn requires --turn-u")
-    report = run_trial(
-        args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer,
-        turn_u=args.turn_u, place_after_turn=args.place_after_turn, inspect_held=args.inspect_held,
-    )
+    if args.initial_facelets is not None and not args.turn_u:
+        parser.error("--initial-facelets requires --turn-u")
+    try:
+        report = run_trial(
+            args.scene, preferred_observation=args.preferred_observation, lower_layer=args.lower_layer,
+            turn_u=args.turn_u, place_after_turn=args.place_after_turn, inspect_held=args.inspect_held,
+            initial_facelets=args.initial_facelets,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(report["mode"], report["success"], report.get("reason") or report.get("handoff", {}).get("reason", ""))
     if not report["success"]:

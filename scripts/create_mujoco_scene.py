@@ -115,12 +115,14 @@ def create_scene(
     seed: int,
     table_center: tuple[float, float, float],
     cube_region: tuple[float, float, float, float],
+    initial_facelets: str | None = None,
 ) -> dict:
     if mode not in {"stationary_random", "motion_then_stop"}:
         raise ValueError(f"unsupported scene mode: {mode}")
-    scramble = prepare_scramble(seed=seed, move_count=25)
-    if not validate_facelets(scramble.facelets):
-        raise ValueError("cube scene cannot be built from an illegal scramble")
+    scramble = prepare_scramble(seed=seed, move_count=25) if initial_facelets is None else None
+    facelets = scramble.facelets if scramble is not None else initial_facelets
+    if not validate_facelets(facelets):
+        raise ValueError("cube scene requires a legal fixed-center URFDLB state")
 
     tree = ET.parse(robot_mjcf)
     root = tree.getroot()
@@ -157,7 +159,7 @@ def create_scene(
         assets,
         position=cube_position,
         yaw=yaw,
-        facelets=scramble.facelets,
+        facelets=facelets,
     )
 
     ET.SubElement(
@@ -175,9 +177,9 @@ def create_scene(
     manifest = {
         "mode": mode,
         "seed": seed,
-        "scramble": scramble.moves,
-        "facelets_urfdlb": scramble.facelets,
-        "legal": validate_facelets(scramble.facelets),
+        "scramble": scramble.moves if scramble is not None else None,
+        "facelets_urfdlb": facelets,
+        "legal": True,
         "table_top_z_m": table_top,
         "cube_initial_position_world_m": list(cube_position),
         "cube_initial_yaw_rad": yaw,
@@ -201,17 +203,22 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--mode", choices=("stationary_random", "motion_then_stop"), default="stationary_random")
     parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--initial-facelets", help="Legal fixed-center URFDLB state to render.")
     parser.add_argument("--table-center", nargs=3, type=float, default=(0.90, 0.0, 0.69))
     parser.add_argument("--cube-region", nargs=4, type=float, default=DEFAULT_CUBE_REGION)
     args = parser.parse_args()
-    result = create_scene(
-        args.robot_mjcf,
-        args.output,
-        mode=args.mode,
-        seed=args.seed,
-        table_center=tuple(args.table_center),
-        cube_region=tuple(args.cube_region),
-    )
+    try:
+        result = create_scene(
+            args.robot_mjcf,
+            args.output,
+            mode=args.mode,
+            seed=args.seed,
+            table_center=tuple(args.table_center),
+            cube_region=tuple(args.cube_region),
+            initial_facelets=args.initial_facelets,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     print(json.dumps(result, indent=2))
 
 

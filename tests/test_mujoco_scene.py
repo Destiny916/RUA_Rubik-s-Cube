@@ -11,6 +11,7 @@ from scripts.compare_g2_grasp_contact import _load_motion_checkpoint
 from scripts.convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _aim_cameras_at_target, _set_initial_joint_positions
 from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
 from scripts.run_g2_contact_turn import HINGE_NAME, build_fixture, measure_facelets
+from scripts.run_g2_layered_tabletop import _check_supplied_facelets, run_trial
 from scripts.run_mujoco_scenario import run_scenario
 
 
@@ -67,6 +68,41 @@ def test_passive_turn_fixture_maps_stickers_to_the_correct_layer(tmp_path):
         mujoco.mj_forward(model, data)
         expected = KinematicCube.from_facelets(manifest["facelets_urfdlb"]).apply_move(move)
         assert measure_facelets(model, data) == expected.facelets
+
+
+def test_scene_validates_supplied_facelets_before_creating_files(tmp_path):
+    robot = tmp_path / "robot.xml"
+    scene = tmp_path / "scene.xml"
+    options = dict(
+        mode="motion_then_stop", seed=123, table_center=(0.9, 0.0, 0.69), cube_region=DEFAULT_CUBE_REGION,
+    )
+    with pytest.raises(ValueError, match="legal fixed-center URFDLB"):
+        create_scene(robot, scene, initial_facelets="U" * 54, **options)
+    assert not scene.exists()
+    assert not scene.with_suffix(".json").exists()
+
+    _minimal_robot_model(robot)
+    facelets = KinematicCube.solved().apply_move("U'").facelets
+    report = create_scene(robot, scene, initial_facelets=facelets, **options)
+    assert report["facelets_urfdlb"] == facelets
+    assert report["scramble"] is None
+    model = build_fixture(scene)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    assert measure_facelets(model, data) == facelets
+
+
+def test_supplied_turn_requires_matching_wrist_evidence(tmp_path):
+    facelets = KinematicCube.solved().apply_move("U'").facelets
+    _check_supplied_facelets(facelets, facelets[:9] + "?" * 45)
+    with pytest.raises(ValueError, match="pre_turn_vision_disagrees"):
+        _check_supplied_facelets(facelets, "R" + "?" * 53)
+    with pytest.raises(ValueError, match="pre_turn_facelets_unavailable"):
+        _check_supplied_facelets(facelets, "?" * 54)
+    scene = tmp_path / "missing.xml"
+    other_move = KinematicCube.solved().apply_move("R'").facelets
+    with pytest.raises(ValueError, match="next solver move must be U"):
+        run_trial(scene, turn_u=True, initial_facelets=other_move)
 
 
 def test_scene_generation_is_seeded_legal_and_loadable(tmp_path):
