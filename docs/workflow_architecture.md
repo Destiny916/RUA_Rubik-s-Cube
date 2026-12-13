@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**状态：** 实施中。已实现魔方状态逻辑、G2 MuJoCo 场景、RGB-D 跟踪、部分 facelet 解码、mock 技能调度、独立层转夹具及 EVA G2 ZMQ 传输。Windows 与 WSL 全量测试均为 253 passed。
+**状态：** 实施中。Windows 与 WSL 均已验证静止和运动后停止的 G2 双臂接触转面试验。完整求解仍需要把视觉状态、重抓、多面转动与 RUA 技能调度接在同一个运行过程中。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
 
 ## 已验证能力与当前边界
 
@@ -20,9 +20,10 @@
 - `cube_kinematics.py` 使用 canonical facelet 状态验证单步面转、逆转、半转和 solver 回放。它是逻辑/运动学状态层，不能替代当前 MuJoCo 单刚体场景中的物理分层转动。
 - `cube_pose.py` 保留 26 个可见 cubie 的 solved 坐标身份，在整数格点上更新选中层位置和局部贴纸法向量。它不提供 facelet 转换或物理接触模型。
 - `scripts/layered_cube_mjcf.py` 是隔离的 MuJoCo 层转和相机 fixture。26 个 cubie 使用 freejoint，非选中层由 world-anchor weld 固定，选中 9 个 cubie 转接到对应 hinge carrier 并用 position servo 转动。完成后按当前世界位姿更新 weld 并恢复锚定。fixture 的 `render_rgbd()` 返回真正渲染的 RGB/depth、fovy 和相机位姿，可直接交给 `RGBDFaceletDecoder`。R 面转动后的斜视相机 partial result 中 27 个已知格均与预测逻辑状态匹配；overhead 单面视角安全返回 `needs_reorient`。状态面片 oracle 从 MuJoCo body pose 另行读取，不注入 decoder。Fixture 假设非选中 cubie 已由世界锚定，不包含双臂抓持、接触力学或 G2 场景连接。伺服未到位时尝试回滚，后置检查/读帧异常会要求 reset。
-- `rubik_partial.py` 五面补全已接入 mock RUA task runtime。上述 24 朝向 sweep 仍是离线后处理，没有调用 runtime 累积流程。G2 桌面场景中的魔方仍是单刚体，不能由该场景接触动力学转动单独一层。隔离 fixture 仅验证已锚定 cube core 条件下的伺服层转。
-- 完整 G2 stationary 和 `motion_then_stop` 场景，以及 WSL MuJoCo EGL RGB-D 渲染已通过仿真验证。G2 关节在场景运行器中保持初始姿态。没有发现 G2 控制器或腕部相机硬件，没有进行真实机器人测试。
-- 位置 IK 检查只覆盖预抓取位置。此前使用 swept-hull 的 55 mm 侧向接触试验约有 18–24 mm 基座穿透；更换为逐 link convex 碰撞网格后，在桌面工作区扫描仍未找到可用的张开进场/闭合双指夹持组合，候选姿态出现约 38–41 mm 基座穿透。抓取、重定向、层转和放置仍未验证。没有发现 G2 兼容训练 checkpoint。当前机器没有配置 `LLM_BASE_URL` 或 `LLM_API_KEY`，未进行 live GPT endpoint 调用。
+- `run_g2_layered_tabletop.py` 在同一 MuJoCo 运行中执行跟踪、抓取、交接及指定试验。静止 seed 41 在持件补拍并核对回位后读到 45 格，唯一补全 R 面，确定性求解器输出 22 步。运动后停止 seed 123 的持件读面覆盖 33 格，返回 `need_more_faces`。
+- `--turn-u` 已在两种参考场景验证双臂接触驱动的 U。静止 seed 41 还通过了 `--initial-facelets` 的来参状态核对和转后放置。装载场景时可指定任一面为被动转层，双臂执行轨迹目前验证到 U。
+- 静止 seed 41 的连续 U 探测试验中，第一次 U 和转后复核通过。第二次从新腕部 RGB-D 估计到的持件姿态超出相同右腕轨迹的逆运动学范围。重抓后重新建立转面工位的流程仍待验证。
+- 当前机器尚未接入实体 G2 控制器及腕部深度流，也未配置 `LLM_BASE_URL` 或 `LLM_API_KEY`。EVA 模拟传输回环与脚本化技能调度已有自动测试。
 
 下文的请求/结果循环、技能清单和状态机描述完整目标架构。`rua_runtime.py` 提供从 mock stable-track/grasp gate 到 solver move/release 的单技能状态协调，尚未连接真实 RGB-D acquisition、相机标定/运动补偿、G2 低层运动或物理抓取 executor。
 
