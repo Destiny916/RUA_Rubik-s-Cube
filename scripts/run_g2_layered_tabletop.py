@@ -22,8 +22,9 @@ from rubik_state import FACES, validate_facelets
 from scripts.compare_g2_grasp_contact import (
     GraspTrial, OPEN_ANGLE_RAD, SERVO_CLOSE_RAD, SERVO_TORQUE_LIMIT_NM, _target_pose, configure_gripper_dynamics,
 )
+from scripts.g2_d_regrasp import prepare_d_turn
 from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, _observe_post_turn, measure_facelets
-from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, MIN_CONTACT_N, _solve_wrist
+from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, LEFT_GRASP_SEED_RAD, MIN_CONTACT_N, _solve_wrist
 from scripts.run_g2_supported_turn import RIGHT_TRANSIT_RAD
 from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
 from scripts.switchable_cube_layer import LAYER_LOCK, SwitchableCubeLayer
@@ -167,7 +168,7 @@ class LowerLayerHandoff(HandoffTrial):
         self._check_right_observation_path(data, command, pose)
         return pose
 
-    def _check_right_observation_path(self, data, command, pose):
+    def _check_right_observation_path(self, data, command, pose, *, clearance=0.002):
         model, pickup = self.model, self.pickup
         proxy = copy(data)
         obstacles = pickup.cube_contact_geoms | self.left_geoms | {pickup.table_geom}
@@ -178,7 +179,7 @@ class LowerLayerHandoff(HandoffTrial):
         for angles in np.linspace(command[pickup.arm_qpos], pose, 22):
             proxy.qpos[pickup.arm_qpos] = angles
             mujoco.mj_kinematics(model, proxy)
-            if any(mujoco.mj_geomDistance(model, proxy, a, b, 0.06, None) < 0.002 for a, b in pairs):
+            if any(mujoco.mj_geomDistance(model, proxy, a, b, 0.06, None) < clearance for a, b in pairs):
                 raise ValueError("right_observation_path_blocked")
 
     def _read_unlocked_cube(self, data, command, advance) -> dict:
@@ -935,12 +936,13 @@ class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
 
     def __init__(
         self, pickup, *, motion, place, tabletop_facelets, cube_layers=None,
-        motion_facelets=None,
+        motion_facelets=None, regrasp_next_face=False,
     ):
         super().__init__(pickup, motion=motion, place=place)
         self.tabletop_facelets = tabletop_facelets
         self.motion_facelets = motion_facelets
         self.cube_layers = cube_layers
+        self.regrasp_next_face = regrasp_next_face
 
     def _read_unlocked_cube(self, data, start, advance):
         command = start.copy()
@@ -988,6 +990,13 @@ class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
                 change.update(active_face=self.cube_layers.active_face, axis_world=axis.tolist())
                 if axis[2] < 0.98:
                     raise ValueError("next_face_not_facing_up")
+                if self.regrasp_next_face:
+                    change["continuous_d_regrasp"] = prepare_d_turn(
+                        self, data, command, move, change["placement"], result["expected_facelets"],
+                        right_seeds=(TURN_RIGHT_SEED_RAD, TURN_PREGRASP_SEED_RAD),
+                        left_view_seed=LOWER_LAYER_VIEW_RAD,
+                        left_grasp_seeds=(LOWER_LAYER_SEED_RAD, LEFT_GRASP_SEED_RAD, INSPECTED_TURN_LEFT_HOLD_RAD),
+                    )
                 change["success"] = True
             except ValueError as error:
                 change["reason"] = str(error)
@@ -1028,6 +1037,7 @@ def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
     turn_u: bool = False, turn_u2: bool = False, place_after_turn: bool = False, inspect_held: bool = False,
     initial_facelets: str | None = None, turn_from_vision: bool = False, prepare_next_face: bool = False,
+    regrasp_next_face: bool = False,
 ) -> dict:
     if sum((turn_u, turn_u2, turn_from_vision)) > 1:
         raise ValueError("choose one turn trial")
@@ -1039,6 +1049,8 @@ def run_trial(
         raise ValueError("placement requires the contact-turn trial")
     if prepare_next_face and (not turn_from_vision or place_after_turn):
         raise ValueError("next-face setup requires --turn-from-vision without final placement")
+    if regrasp_next_face and not prepare_next_face:
+        raise ValueError("--regrasp-next-face requires --prepare-next-face")
     if initial_facelets is not None and requested_move is None:
         raise ValueError("initial facelets require the contact-turn trial")
     solution = solve_facelets(initial_facelets) if initial_facelets is not None else None
@@ -1088,7 +1100,7 @@ def run_trial(
         if turn_from_vision:
             handoff = VisualTabletopTurn(
                 pickup, motion=motion, place=place_after_turn, tabletop_facelets=tabletop_view.partial_facelets,
-                cube_layers=cube_layers,
+                cube_layers=cube_layers, regrasp_next_face=regrasp_next_face,
             )
         else:
             handoff = HeldCubeInspection(pickup, motion=motion, tabletop_facelets=tabletop_view.partial_facelets)
@@ -1167,6 +1179,10 @@ def main() -> None:
         help="After the visual U, place the cube for a D-layer regrasp and select the passive D hinge.",
     )
     parser.add_argument(
+        "--regrasp-next-face", action="store_true",
+        help="Continue the D-up setup with a vision-verified right pickup and left handoff.",
+    )
+    parser.add_argument(
         "--initial-facelets",
         help="Use a legal URFDLB state if its first solver move matches the selected turn and wrist images agree.",
     )
@@ -1187,7 +1203,7 @@ def main() -> None:
             turn_u=args.turn_u, turn_u2=args.turn_u2, place_after_turn=args.place_after_turn,
             inspect_held=args.inspect_held,
             initial_facelets=args.initial_facelets, turn_from_vision=args.turn_from_vision,
-            prepare_next_face=args.prepare_next_face,
+            prepare_next_face=args.prepare_next_face, regrasp_next_face=args.regrasp_next_face,
         )
     except ValueError as error:
         parser.error(str(error))

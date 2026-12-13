@@ -145,6 +145,85 @@ class HandoffTrial:
             raise ValueError("left_grasp_path_blocked")
         return grasp
 
+    def _position_servos(self):
+        actuators = self.pickup._configure_position_actuators()
+        joints = self.model.actuator_trnid[actuators, 0]
+        return actuators, self.model.jnt_qposadr[joints], self.model.jnt_dofadr[joints]
+
+    def _advance_phase(
+        self, data, command, label, duration, goal, servo, *, require_left=False, require_right=False,
+        right_torque_limit=SERVO_TORQUE_LIMIT_NM, allow_table_support=False,
+    ):
+        model, pickup = self.model, self.pickup
+        actuators, actuator_qpos, actuator_dofs = servo
+        samples = round(duration / model.opt.timestep)
+        both_hands = left_only = left_samples = right_samples = table_samples = unsupported_samples = 0
+        peak_force = 0.0
+        collisions = set()
+        min_height = float("inf")
+        max_slip = 0.0
+        for step in range(1, samples + 1):
+            progress = step / samples
+            target = command + (goal - command) * (progress * progress * (3.0 - 2.0 * progress))
+            data.ctrl[actuators] = target[actuator_qpos]
+            data.qfrc_applied[actuator_dofs] = data.qfrc_bias[actuator_dofs]
+            error = target[pickup.master_qpos] - data.qpos[pickup.master_qpos]
+            right_effort = 22.0 * error - 0.18 * data.qvel[pickup.master_dof]
+            data.qfrc_applied[pickup.master_dof] = np.clip(
+                right_effort, -right_torque_limit, right_torque_limit
+            )
+            mujoco.mj_forward(model, data)
+            force, table = self._contacts(data, collisions)
+            left = np.all(force[:2] > MIN_CONTACT_N)
+            right = np.all(force[2:] > MIN_CONTACT_N)
+            left_samples += bool(left)
+            right_samples += bool(right)
+            both_hands += bool(left and right)
+            left_only += bool(left and np.all(force[2:] <= MIN_CONTACT_N))
+            table_samples += table
+            if require_left or require_right:
+                supported = (left or not require_left) and (right or not require_right)
+            else:
+                supported = left or right or (allow_table_support and table)
+            unsupported_samples += bool(not supported)
+            peak_force = max(peak_force, float(force.max()))
+            min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
+            relative = data.xmat[self.left_base].reshape(3, 3).T @ (
+                data.xpos[self.cube_body] - data.xpos[self.left_base]
+            )
+            if step == 1:
+                first_relative = relative
+            max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
+            if collisions or (table and not allow_table_support) or not supported:
+                break
+            mujoco.mj_step(model, data)
+            if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
+                raise RuntimeError(f"invalid simulation acceleration in {label}")
+        next_command = goal if step == samples else target
+        evidence = {
+            "samples": step,
+            "four_tip_samples": both_hands,
+            "left_bilateral_samples": left_samples,
+            "right_bilateral_samples": right_samples,
+            "left_only_samples": left_only,
+            "table_samples": table_samples,
+            "no_bilateral_hand_samples": unsupported_samples,
+            "min_cube_height_world_m": min_height,
+            "final_cube_position_world_m": data.qpos[pickup.cube_qpos : pickup.cube_qpos + 3].tolist(),
+            "peak_fingertip_normal_force_n": peak_force,
+            "max_cube_displacement_in_left_wrist_m": max_slip,
+            "collision_pairs": sorted(collisions),
+        }
+        reason = None
+        if collisions or (table_samples and not allow_table_support):
+            reason = f"{label}_collision_or_table_contact"
+        elif unsupported_samples:
+            if require_right and not right:
+                reason = f"{label}_lost_right_bilateral_support"
+            else:
+                reason = f"{label}_lost_bilateral_support"
+        return next_command, evidence, reason
+
     def run(self, data: mujoco.MjData, command: np.ndarray, *, on_left_hold=None) -> dict:
         model, pickup = self.model, self.pickup
         right_qpos = pickup.arm_qpos
@@ -153,10 +232,7 @@ class HandoffTrial:
         model.geom_contype[list(self.left_geoms)] |= 2
         model.geom_conaffinity[list(self.right_geoms)] |= 2
         mujoco.mj_setConst(model, mujoco.MjData(model))
-        actuators = pickup._configure_position_actuators()
-        actuator_joints = model.actuator_trnid[actuators, 0]
-        actuator_qpos = model.jnt_qposadr[actuator_joints]
-        actuator_dofs = model.jnt_dofadr[actuator_joints]
+        servo = self._position_servos()
         phases = {}
         observations = {}
         rejected_approaches = []
@@ -164,69 +240,17 @@ class HandoffTrial:
         initial_height = float(data.qpos[pickup.cube_qpos + 2])
 
         def advance(
-            label, duration, goal, *, require_left=False, right_torque_limit=SERVO_TORQUE_LIMIT_NM,
-            allow_table_support=False,
+            label, duration, goal, *, require_left=False, require_right=False,
+            right_torque_limit=SERVO_TORQUE_LIMIT_NM, allow_table_support=False,
         ):
             nonlocal command
-            samples = round(duration / model.opt.timestep)
-            both_hands = left_only = left_samples = right_samples = table_samples = unsupported_samples = 0
-            peak_force = 0.0
-            collisions = set()
-            min_height = float("inf")
-            max_slip = 0.0
-            for step in range(1, samples + 1):
-                progress = step / samples
-                target = command + (goal - command) * (progress * progress * (3.0 - 2.0 * progress))
-                data.ctrl[actuators] = target[actuator_qpos]
-                data.qfrc_applied[actuator_dofs] = data.qfrc_bias[actuator_dofs]
-                error = target[pickup.master_qpos] - data.qpos[pickup.master_qpos]
-                right_effort = 22.0 * error - 0.18 * data.qvel[pickup.master_dof]
-                data.qfrc_applied[pickup.master_dof] = np.clip(
-                    right_effort, -right_torque_limit, right_torque_limit
-                )
-                mujoco.mj_forward(model, data)
-                force, table = self._contacts(data, collisions)
-                left = np.all(force[:2] > MIN_CONTACT_N)
-                right = np.all(force[2:] > MIN_CONTACT_N)
-                left_samples += bool(left)
-                right_samples += bool(right)
-                both_hands += bool(left and right)
-                left_only += bool(left and np.all(force[2:] <= MIN_CONTACT_N))
-                table_samples += table
-                supported = left if require_left else left or right or (allow_table_support and table)
-                unsupported_samples += bool(not supported)
-                peak_force = max(peak_force, float(force.max()))
-                min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
-                relative = data.xmat[self.left_base].reshape(3, 3).T @ (
-                    data.xpos[self.cube_body] - data.xpos[self.left_base]
-                )
-                if step == 1:
-                    first_relative = relative
-                max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
-                if collisions or (table and not allow_table_support) or not supported:
-                    break
-                mujoco.mj_step(model, data)
-                if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
-                    raise RuntimeError(f"invalid simulation acceleration in {label}")
-            command = goal if step == samples else target
-            phases[label] = {
-                "samples": step,
-                "four_tip_samples": both_hands,
-                "left_bilateral_samples": left_samples,
-                "right_bilateral_samples": right_samples,
-                "left_only_samples": left_only,
-                "table_samples": table_samples,
-                "no_bilateral_hand_samples": unsupported_samples,
-                "min_cube_height_world_m": min_height,
-                "final_cube_position_world_m": data.qpos[pickup.cube_qpos : pickup.cube_qpos + 3].tolist(),
-                "peak_fingertip_normal_force_n": peak_force,
-                "max_cube_displacement_in_left_wrist_m": max_slip,
-                "collision_pairs": sorted(collisions),
-            }
-            if collisions or (table_samples and not allow_table_support):
-                raise ValueError(f"{label}_collision_or_table_contact")
-            if unsupported_samples:
-                raise ValueError(f"{label}_lost_bilateral_support")
+            command, phases[label], reason = self._advance_phase(
+                data, command, label, duration, goal, servo,
+                require_left=require_left, require_right=require_right, right_torque_limit=right_torque_limit,
+                allow_table_support=allow_table_support,
+            )
+            if reason:
+                raise ValueError(reason)
             return phases[label]
 
         def observe(renderer, label):
