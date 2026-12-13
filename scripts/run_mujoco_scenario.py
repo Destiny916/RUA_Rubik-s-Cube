@@ -8,13 +8,14 @@ import json
 import math
 import random
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 
 import mujoco
 import numpy as np
 from PIL import Image
 
-from cube_facelets_vision import RGBDCubePoseTracker
+from cube_facelets_vision import RGBDCubePoseTracker, RGBDObservation
 
 try:
     from .convert_g2_to_mjcf import INITIAL_JOINT_POSITIONS, _set_initial_joint_positions
@@ -121,6 +122,7 @@ def observe_tabletop(
     move_duration: float = 1.5,
     settle_duration: float = 1.2,
     observation_hz: float = 10.0,
+    capture_callback: Callable[[list[RGBDObservation], float, str], None] | None = None,
 ) -> dict:
     """Track the cube and leave the settled physics state in the supplied data."""
     cube_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rubiks_cube_free")
@@ -155,12 +157,15 @@ def observe_tabletop(
     def record(row: dict, time: float) -> None:
         nonlocal image_shapes, last_observation
         views, image_shapes = _capture_wrist_views(model, data, renderer, output_dir, time)
+        observation_ref = f"wrist-rgbd-{len(report_rows):06d}"
         row["target_report"] = tracker.observe(
             views,
             timestamp_s=time,
             target_id="tabletop-cube",
-            observation_ref=f"wrist-rgbd-{len(report_rows):06d}",
+            observation_ref=observation_ref,
         )
+        if capture_callback is not None:
+            capture_callback(views, time, observation_ref)
         report_rows.append(row)
         last_observation = time
 

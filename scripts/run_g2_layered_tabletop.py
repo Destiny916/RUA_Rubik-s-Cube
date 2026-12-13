@@ -132,13 +132,14 @@ class LowerLayerHandoff(HandoffTrial):
                 collisions.add("/".join((self.model.geom(arm).name, self.model.geom(body).name)))
         return force, table
 
-    def run(self, data, command):
+    def run(self, data, command, *, on_left_hold=None):
         # Model the left pads' resistance to twisting, as in the isolated turn trial.
         for tip, index in self.tip_index.items():
             if index < 2:
                 self.model.geom_condim[tip] = 4
                 self.model.geom_friction[tip, 1] = 0.015
-        return super().run(data, command, on_left_hold=self._unlock_layer)
+        continuation = self._unlock_layer if on_left_hold is None else on_left_hold
+        return super().run(data, command, on_left_hold=continuation)
 
     def _plan_right_observation(self, data, command, center, angles, distance):
         model = self.model
@@ -259,9 +260,10 @@ class LowerLayerHandoff(HandoffTrial):
 class HeldCubeInspection(LowerLayerHandoff):
     """Expose additional stickers and verify the return to the original pose."""
 
-    def __init__(self, pickup, *, motion, tabletop_facelets=None):
+    def __init__(self, pickup, *, motion, tabletop_facelets=None, motion_facelets=None):
         super().__init__(pickup, motion=motion)
         self.tabletop_facelets = tabletop_facelets
+        self.motion_facelets = motion_facelets
 
     def _read_unlocked_cube(self, data, start, advance):
         command = start.copy()
@@ -280,12 +282,20 @@ class HeldCubeInspection(LowerLayerHandoff):
         combined = self._merge_view(initial_view["partial_facelets"], first)
         if self.tabletop_facelets is not None:
             combined = self._merge_view(combined, self.tabletop_facelets)
+        if self.motion_facelets is not None:
+            combined = self._merge_view(combined, self.motion_facelets)
+        additional = None
         if not self.motion:
             second, _, displacement, angle = self._inspect_view(
                 data, command, move, restored, initial_view, -75.0, (0.0, 0.03, 0.03),
                 phase="inspection_bottom", travel=3.0, right_camera_angles=(-120.0, 32.0),
             )
             combined = self._merge_view(combined, second)
+        elif self.motion_facelets is not None and len(self._complete_faces(combined)) < 5:
+            additional, displacement, angle = self._inspect_motion_additional_view(
+                data, command, move, initial_view, combined,
+            )
+            combined = additional["combined_facelets"]
         complete_faces = [face for index, face in enumerate(FACES) if "?" not in combined[index * 9 : index * 9 + 9]]
         cube_state = None
         inference_status = "need_more_faces"
@@ -310,8 +320,158 @@ class HeldCubeInspection(LowerLayerHandoff):
                 "known_facelets": 54 - combined.count("?"),
                 "restored_center_error_m": displacement,
                 "restored_rotation_error_rad": angle,
+                **({"additional_motion_view": additional["report"]} if additional is not None else {}),
             },
         }
+
+    @staticmethod
+    def _complete_faces(facelets):
+        return [face for index, face in enumerate(FACES) if "?" not in facelets[index * 9 : index * 9 + 9]]
+
+    def _inspect_motion_additional_view(self, data, command, move, initial_view, combined):
+        model, pickup = self.model, self.pickup
+        for geom, index in self.tip_index.items():
+            if index < 2:
+                model.geom_friction[geom, :2] = (2.0, 0.12)
+        pose_decoder = RGBDFaceletDecoder()
+        sticker_decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
+        with mujoco.Renderer(model, width=640, height=480) as renderer:
+            def read(target):
+                mujoco.mj_forward(model, target)
+                views, _ = _capture_wrist_views(model, target, renderer, None, data.time)
+                return pose_decoder.decode_multiview(views)
+
+            observation = read(data)
+            carry = self._carry_observation(observation)
+            center = np.asarray(carry["center_world_m"])
+            rotation = np.asarray(carry["rotation_world"])
+            original = command.copy()
+            wrist_position = data.xpos[self.left_base].copy()
+            wrist_rotation = data.xmat[self.left_base].reshape(3, 3).copy()
+
+            left_target = original.copy()
+            shift = np.array((-0.07, -0.04, 0.12))
+            left_target[self.left_qpos] = self._retarget_wrist(
+                data, center, center + shift, Rotation.from_euler("x", -70.0, degrees=True).as_matrix(),
+            )
+            self._check_carry_path(data, command, left_target, carry)
+
+            proxy = copy(data)
+            proxy.qpos[self.left_qpos] = left_target[self.left_qpos]
+            mujoco.mj_kinematics(model, proxy)
+            current_wrist_rotation = proxy.xmat[self.left_base].reshape(3, 3)
+            wrist_delta = current_wrist_rotation @ wrist_rotation.T
+            predicted_center = proxy.xpos[self.left_base] + wrist_delta @ (center - wrist_position)
+            predicted_rotation = wrist_delta @ rotation
+            proxy.qpos[pickup.cube_qpos : pickup.cube_qpos + 7] = [
+                *predicted_center, *np.roll(Rotation.from_matrix(predicted_rotation).as_quat(), 1),
+            ]
+
+            camera = model.camera("wrist_right_rgbd").id
+            right_wrist_rotation = data.xmat[pickup.base].reshape(3, 3).copy()
+            camera_rotation_in_wrist = right_wrist_rotation.T @ data.cam_xmat[camera].reshape(3, 3)
+            camera_position_in_wrist = right_wrist_rotation.T @ (data.cam_xpos[camera] - data.xpos[pickup.base])
+            yaw, elevation = np.deg2rad((-120.0, 5.0))
+            direction = np.array((np.cos(yaw) * np.cos(elevation), np.sin(yaw) * np.cos(elevation), np.sin(elevation)))
+            across = np.cross(-direction, (0.0, 0.0, 1.0))
+            across /= np.linalg.norm(across)
+            camera_orientation = np.column_stack((across, np.cross(across, -direction), direction))
+            right_orientation = camera_orientation @ camera_rotation_in_wrist.T
+            right_position = predicted_center + 0.25 * direction - right_orientation @ camera_position_in_wrist
+            right_target = _solve_wrist(
+                model, proxy, pickup.arm_ids, pickup.base, right_position, right_orientation,
+                data.qpos[pickup.arm_qpos],
+            )
+
+            right_pairs = tuple(pair for pair in self.torso_pairs if pair[0] in self.right_geoms)
+            obstacles = self.left_geoms | pickup.cube_contact_geoms | {pickup.table_geom}
+            right_pairs += tuple((arm, obstacle) for arm in self.right_geoms for obstacle in obstacles)
+            for joints in np.linspace(original[pickup.arm_qpos], right_target, 22):
+                proxy.qpos[pickup.arm_qpos] = joints
+                mujoco.mj_kinematics(model, proxy)
+                if any(
+                    mujoco.mj_geomDistance(model, proxy, first, second, 0.04, None) < 0.002
+                    for first, second in right_pairs
+                ):
+                    raise ValueError("additional_motion_view_right_path_blocked")
+
+            move("additional_view_left", 4.0, left_target)
+            move("additional_view_left_hold", 0.6, left_target)
+            right_goal = left_target.copy()
+            right_goal[pickup.arm_qpos] = right_target
+            move("additional_view_right", 1.4, right_goal)
+            move("additional_view_right_hold", 0.5, right_goal)
+            mujoco.mj_forward(model, data)
+            views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+            fresh = sticker_decoder.decode_multiview(views)
+            if fresh.partial_facelets is None:
+                raise ValueError(fresh.reason or "additional_motion_view_unavailable")
+            combined = self._merge_view(combined, fresh.partial_facelets)
+            move("additional_view_right_return", 1.4, left_target)
+
+            restored_read = read(data)
+            if restored_read.cube_center_world is None:
+                restored_read = fresh
+            return_target = original.copy()
+            wrist_bias = np.array((-0.005, 0.0, 0.0042))
+            correction = Rotation.from_euler("xyz", (0.0, -0.3, 0.0), degrees=True).as_matrix()
+            proxy.qpos[self.left_qpos] = original[self.left_qpos]
+            mujoco.mj_kinematics(model, proxy)
+            nominal_wrist_position = proxy.xpos[self.left_base].copy()
+            nominal_wrist_rotation = proxy.xmat[self.left_base].reshape(3, 3).copy()
+            return_target[self.left_qpos] = _solve_wrist(
+                model, copy(data), self.left_arm, self.left_base,
+                nominal_wrist_position + wrist_bias, correction @ nominal_wrist_rotation,
+                original[self.left_qpos],
+            )
+            self._check_carry_path(data, command, return_target, self._carry_observation(restored_read))
+            move("additional_view_left_return", 5.0, return_target)
+            hold = move("additional_view_restore_hold", 0.6, return_target)
+            mujoco.mj_forward(model, data)
+            final_views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+            final = pose_decoder.decode_multiview(
+                final_views, cube_center_hint_world=initial_view["center_world_m"],
+            )
+            final_view_label = "left_wrist_rgbd"
+            if final.cube_center_world is None or final.cube_rotation_world is None:
+                right_view = self._plan_right_observation(
+                    data, command, initial_view["center_world_m"], (-120.0, 40.0), 0.20,
+                )
+                observe_goal = command.copy()
+                observe_goal[pickup.arm_qpos] = right_view
+                move("additional_view_final_right_camera", 1.4, observe_goal)
+                move("additional_view_final_right_camera_hold", 0.5, observe_goal)
+                mujoco.mj_forward(model, data)
+                final_views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
+                final = pose_decoder.decode_multiview(
+                    final_views, cube_center_hint_world=initial_view["center_world_m"],
+                )
+                if final.cube_center_world is None or final.cube_rotation_world is None:
+                    raise ValueError(final.reason or "final_rgbd_pose_unavailable")
+                final_view_label = "right_wrist_rgbd"
+                if final.partial_facelets is not None:
+                    combined = self._merge_view(combined, final.partial_facelets)
+
+        final_carry = self._carry_observation(final)
+        reference_center = np.asarray(initial_view["center_world_m"])
+        reference_rotation = np.asarray(initial_view["rotation_world"])
+        displacement = float(np.linalg.norm(np.asarray(final_carry["center_world_m"]) - reference_center))
+        delta = reference_rotation @ np.asarray(final_carry["rotation_world"]).T
+        angle = float(Rotation.from_matrix(delta).magnitude())
+        if hold["left_only_samples"] != hold["samples"] or displacement > 0.004 or angle > math.radians(5.0):
+            raise ValueError("additional_motion_view_restore_unverified")
+        return {
+            "combined_facelets": combined,
+            "report": {
+                "partial_facelets": fresh.partial_facelets,
+                "known_facelets": 54 - combined.count("?"),
+                "restored_center_error_m": displacement,
+                "restored_rotation_error_rad": angle,
+                "left_only_samples": hold["left_only_samples"],
+                "samples": hold["samples"],
+                "return_pose_observation": final_view_label,
+            },
+        }, displacement, angle
 
     def _inspect_view(
         self, data, command, move, initial_view, reference, roll, shift, *,
@@ -773,9 +933,13 @@ class TabletopTurn(LowerLayerHandoff):
 class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
     """Execute the first supported solver move from the held visual reading."""
 
-    def __init__(self, pickup, *, motion, place, tabletop_facelets, cube_layers=None):
+    def __init__(
+        self, pickup, *, motion, place, tabletop_facelets, cube_layers=None,
+        motion_facelets=None,
+    ):
         super().__init__(pickup, motion=motion, place=place)
         self.tabletop_facelets = tabletop_facelets
+        self.motion_facelets = motion_facelets
         self.cube_layers = cube_layers
 
     def _read_unlocked_cube(self, data, start, advance):

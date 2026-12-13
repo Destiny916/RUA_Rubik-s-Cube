@@ -222,6 +222,7 @@ class RGBDFaceletDecoder:
         color_to_face: dict[str, str] | None = None,
         minimum_face_stickers: int = 5,
         max_face_plane_error_m: float | None = None,
+        sampling_white_value_min: int = 100,
     ):
         if cube_size_m <= 0 or sticker_thickness_m < 0:
             raise ValueError("cube size must be positive and sticker thickness non-negative")
@@ -236,7 +237,10 @@ class RGBDFaceletDecoder:
             not isfinite(max_face_plane_error_m) or max_face_plane_error_m <= 0
         ):
             raise ValueError("max_face_plane_error_m must be positive and finite")
+        if type(sampling_white_value_min) is not int or not 0 <= sampling_white_value_min <= 255:
+            raise ValueError("sampling_white_value_min must be an integer from 0 to 255")
         self.max_face_plane_error_m = max_face_plane_error_m
+        self.sampling_white_value_min = sampling_white_value_min
 
     def decode(
         self,
@@ -450,7 +454,9 @@ class RGBDFaceletDecoder:
                     continue
 
             rgb_patch = rgb[pixel_y - 1 : pixel_y + 2, pixel_x - 1 : pixel_x + 2]
-            for color_name, mask in _sticker_color_masks(rgb_patch).items():
+            for color_name, mask in _sticker_color_masks(
+                rgb_patch, white_value_min=self.sampling_white_value_min,
+            ).items():
                 best_counts[color_name] = max(best_counts.get(color_name, 0), int((mask & on_face).sum()))
         supported = sorted(
             ((count, name) for name, count in best_counts.items() if count >= 4), reverse=True,
@@ -507,7 +513,9 @@ class RGBDFaceletDecoder:
             offsets = points_world - world_point
             normal_offsets = offsets @ group.normal_world
             distance = np.linalg.norm(offsets - normal_offsets[..., None] * group.normal_world, axis=-1)
-            colors = _sticker_color_masks(rgb[top:bottom, left:right])
+            colors = _sticker_color_masks(
+                rgb[top:bottom, left:right], white_value_min=self.sampling_white_value_min,
+            )
             for radius in radii:
                 nearby = on_face & (distance <= radius)
                 counts = [(name, np.count_nonzero(mask & nearby)) for name, mask in colors.items()]
@@ -789,9 +797,11 @@ class RGBDFaceletDecoder:
             raise ValueError("table plane normal must be a finite, non-zero 3D vector")
         normal = normal / normal_magnitude
         offset /= normal_magnitude
-        if abs(float(np.dot(normal, rotation[:, 2]))) < np.cos(np.deg2rad(20)):
-            raise ValueError("table plane normal is inconsistent with the cube's canonical U axis")
-        if np.dot(normal, rotation[:, 2]) < 0:
+        if np.max(np.abs(normal @ rotation)) < np.cos(np.deg2rad(20)):
+            raise ValueError("table plane normal is inconsistent with the cube's face normals")
+        # The tabletop supports the cube from below in world coordinates.
+        # Cube orientation does not determine the sign of the plane equation.
+        if normal[2] < 0:
             normal = -normal
             offset = -offset
         target_height = offset + self.cube_size_m / 2
@@ -829,7 +839,7 @@ class RGBDFaceletDecoder:
         return FaceletVisionResult("needs_reorient", None, visible, None, None, reason)
 
 
-def _sticker_color_masks(rgb: np.ndarray) -> dict[str, np.ndarray]:
+def _sticker_color_masks(rgb: np.ndarray, *, white_value_min: int = 135) -> dict[str, np.ndarray]:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     hue, saturation, value = cv2.split(hsv)
     return {
@@ -838,5 +848,5 @@ def _sticker_color_masks(rgb: np.ndarray) -> dict[str, np.ndarray]:
         "yellow": ((hue >= 23) & (hue < 40) & (saturation > 85) & (value > 35)),
         "green": ((hue >= 38) & (hue < 92) & (saturation > 60) & (value > 25)),
         "blue": ((hue >= 92) & (hue < 140) & (saturation > 60) & (value > 25)),
-        "white": ((saturation < 55) & (value > 135)),
+        "white": ((saturation < 55) & (value > white_value_min)),
     }

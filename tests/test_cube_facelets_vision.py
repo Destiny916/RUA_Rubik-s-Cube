@@ -519,10 +519,10 @@ def test_center_hint_registers_an_occluded_face_without_inventing_stickers():
     assert decoder._fit_face_grid(stickers, np.array([0.1, 0.0, 0.0])) is None
 
 
-def test_table_plane_constraint_is_invariant_to_plane_equation_scale():
+@pytest.mark.parametrize("rotation", [np.eye(3), np.diag((1, -1, -1)), np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])])
+def test_table_plane_constraint_is_invariant_to_plane_equation_scale(rotation):
     decoder = RGBDFaceletDecoder()
     groups = [_plane_group("U", (0, 0, 1), (0.2, 0.3, 0.7))]
-    rotation = np.eye(3)
 
     unit_center = decoder._constrain_center_with_table(
         groups, rotation, ((0, 0, 1), 0.63)
@@ -618,3 +618,27 @@ def test_depth_checked_sticker_neighborhood_can_read_around_center_occlusion(nei
     decoder = RGBDFaceletDecoder(max_face_plane_error_m=0.0025)
 
     assert decoder._sample_color_at_world_point(center, group, views) == expected
+
+
+@pytest.mark.parametrize("sampling_white_value_min, expected", [(None, "U"), (135, None), (100, "U")])
+def test_sampling_white_threshold_does_not_change_sticker_detection(sampling_white_value_min, expected):
+    group = _plane_group("U", (0.0, 0.0, 1.0), (0.0, 0.0, 0.0))
+    center = group.face_center_world
+    rgb = np.full((240, 240, 3), 110, dtype=np.uint8)
+    depth = np.full((240, 240), 0.25)
+    camera = center + np.array([0.0, 0.0, 0.25])
+    views = [(rgb, depth, math.pi / 2, camera, np.eye(3))]
+    decoder = (
+        RGBDFaceletDecoder()
+        if sampling_white_value_min is None
+        else RGBDFaceletDecoder(sampling_white_value_min=sampling_white_value_min)
+    )
+
+    assert decoder._sample_color_at_world_point(center, group, views) == expected
+    assert not decoder._find_stickers(rgb, depth, math.pi / 2, camera, np.eye(3))
+
+
+@pytest.mark.parametrize("value", [-1, 256, 100.0, True])
+def test_sampling_white_threshold_must_be_an_integer_byte(value):
+    with pytest.raises(ValueError, match="sampling_white_value_min"):
+        RGBDFaceletDecoder(sampling_white_value_min=value)
