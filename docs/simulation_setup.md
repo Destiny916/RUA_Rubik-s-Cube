@@ -315,6 +315,23 @@ $facelets = "BDRRUUUFDLRUURURRULLFLFLBUFRBDDDBLFLDDBRLBBLUFBRFBFFDD"
 
 Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面、转后视觉复核与放置在两端均回归通过。当前双臂闭环使用 `U` 轨迹。运行中换层、其他面的抓持姿态和连续转面仍待接入。
 
+## 双臂接触执行 U2 并放置
+
+```powershell
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\scene.xml" --turn-u2 --place-after-turn --output "$build\u2_place.json"
+```
+
+静止 seed 41 中左手继续支撑，右手完成第一次 U 后松开并退回观察位置。新的双腕 RGB-D 核对第一次转动的结果，重新估计魔方位姿并确定第二次接近方向。第二次夹紧按仿真标定使用 0.5 N·m 力矩上限和 1.8 的支撑指尖滑动摩擦系数。第二次转后重新估计中心并核对新图像。
+
+| 验证项 | Windows | WSL Ubuntu 24.04.5 EGL |
+| --- | ---: | ---: |
+| 两次接触转角 | −90.93°、−91.27° | −90.95°、−91.28° |
+| 两次转后核对的格数 | 18、25 | 18、25 |
+| 转面及观察阶段左手双指支撑 | 27,400 / 27,400 | 27,400 / 27,400 |
+| 放置张爪阶段的桌面支撑 | 700 / 700 | 700 / 700 |
+
+两端均完成放置，最终 54 格与 U2 预期一致。该场景首次转动的完整参考状态来自仿真贴纸位置，随后以 RGB-D 验证结果推进。两端均通过 292 项 pytest。运动后停止的 U2、跨面转动和求解器自动调度仍待联调。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。

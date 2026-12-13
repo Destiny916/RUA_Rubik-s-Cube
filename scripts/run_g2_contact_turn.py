@@ -258,10 +258,12 @@ def _execute(model, data, arm, pregrasp, path, *, close_angle):
     return report
 
 
-def _observe_post_turn(model, data, before, move, *, cube_center_hint_world=None) -> dict:
+def _observe_post_turn(model, data, before, move, *, cube_center_hint_world=None, decoder=None) -> dict:
     with mujoco.Renderer(model, width=640, height=480) as renderer:
         views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
-    observation = RGBDFaceletDecoder().decode_multiview(views, cube_center_hint_world=cube_center_hint_world)
+    if decoder is None:
+        decoder = RGBDFaceletDecoder()
+    observation = decoder.decode_multiview(views, cube_center_hint_world=cube_center_hint_world)
     observed = observation.partial_facelets
     error = observation.reason
     if observed is not None:
