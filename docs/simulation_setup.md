@@ -349,6 +349,16 @@ Windows 和 WSL 各通过 292 项 pytest，静止 seed 41 的 `U` 接触转面�
 
 右爪使用经仿真验证的侧向偏移与力矩上限，左腕使用补拍回位后的试验工位。两端 pytest 各通过 292 项，原 `--turn-u2 --place-after-turn` 均回归通过。运动 seed 123 读到 33 格，返回 `visual_state_unresolved`，保持持件并停止转面。该试验只执行求解首步，放置是可选的单步验收。
 
+## 视觉首步后的 D 面换层
+
+```powershell
+.venv\Scripts\python.exe -m scripts.run_g2_layered_tabletop "$build\scene.xml" --turn-from-vision --prepare-next-face --output "$build\next_face.json"
+```
+
+静止 seed 41 完成视觉首步 U 后，求解队列下一步为 D2。左手根据新双腕 RGB-D 将魔方以 D 面朝上放到桌面。Windows 和 WSL Ubuntu 24.04.5 EGL 均完成张爪和退让，桌面支撑分别为 700/700 和 900/900 个采样。结束时 D 轴朝上。
+
+仿真在桌面稳定后切换被动铰链。程序验证上一步的终态与当前贴纸几何一致，再将同一自由体的内部坐标系和贴纸索引映射到下一面。两端切换后均读回完整的 U 转后状态。模型测试覆盖六面之间切换、机器人状态与格色世界位置保留，以及连续七个跨面几何转动。两端各通过 293 项 pytest。此命令停在 D 面朝上的桌面状态，后续视觉重抓及 D2 接触转动分别验证。
+
 ## EVA G2 协议验证
 
 在项目环境中安装可选的 `eva-transport` extra，然后运行 `python -m pytest -q tests/test_eva_zmq_transport.py`。测试在本机临时端口交换消息，校验固定版本 EVA-CLIENT 的关节分组顺序、彩色图像转换、最新有效观测、重复时间戳及目标形状和值。

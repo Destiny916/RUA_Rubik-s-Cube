@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 from cube_facelets_vision import RGBDFaceletDecoder
 from cube_kinematics import KinematicCube, verify_turn_facelets
 from cube_pose import FACE_NORMALS
+from rubik_state import FACES
 from scripts.compare_g2_grasp_contact import (
     OPEN_ANGLE_RAD,
     RIGHT_ARM,
@@ -31,6 +32,7 @@ from scripts.run_mujoco_scenario import _capture_wrist_views
 FIXTURE_CENTER_M = np.array([0.70, -0.10, 0.762])
 PITCH_M = 0.0185
 HINGE_NAME = "passive_U"
+FACE_FROM_NORMAL = {normal: face for face, normal in FACE_NORMALS.items()}
 IK_SEEDS = {
     "U": np.array([
         0.5038612241296245, -1.6296291888041854, -0.6047306751042882,
@@ -106,26 +108,33 @@ def build_fixture(scene_path: Path) -> mujoco.MjModel:
     return model
 
 
-def measure_facelets(model: mujoco.MjModel, data: mujoco.MjData) -> str:
+def _sticker_cell(position, normal) -> int:
+    rounded_normal = tuple(np.rint(normal).astype(int))
+    if rounded_normal not in FACE_FROM_NORMAL or np.linalg.norm(normal - rounded_normal) > 0.04:
+        raise ValueError("a sticker normal is between canonical faces")
+    face = FACE_FROM_NORMAL[rounded_normal]
+    grid = tuple(np.rint(position / PITCH_M).clip(-1, 1).astype(int))
+    row, col = _face_grid_cell(face, grid)
+    return FACES.index(face) * 9 + 3 * row + col
+
+
+def measure_facelets(
+    model: mujoco.MjModel, data: mujoco.MjData, *, canonical_from_body: np.ndarray | None = None,
+) -> str:
     """Recover the canonical 54 stickers from their simulated poses."""
     cube = model.body("rubiks_cube").id
-    rotation = data.xmat[cube].reshape(3, 3)
+    canonical_from_world = data.xmat[cube].reshape(3, 3).T
+    if canonical_from_body is not None:
+        canonical_from_world = canonical_from_body @ canonical_from_world
     center = data.xpos[cube]
-    normal_to_face = {normal: face for face, normal in FACE_NORMALS.items()}
     result = ["?"] * 54
     for geom_id in range(model.ngeom):
         geom = model.geom(geom_id)
         if not geom.name.startswith("sticker_"):
             continue
-        local_normal = rotation.T @ data.geom_xmat[geom_id].reshape(3, 3)[:, 2]
-        rounded_normal = tuple(np.rint(local_normal).astype(int))
-        if rounded_normal not in normal_to_face or np.linalg.norm(local_normal - rounded_normal) > 0.04:
-            raise ValueError("a sticker normal is between canonical faces")
-        face = normal_to_face[rounded_normal]
-        local_position = rotation.T @ (data.geom_xpos[geom_id] - center)
-        grid = np.rint(local_position / PITCH_M).clip(-1, 1).astype(int)
-        row, col = _face_grid_cell(face, tuple(grid))
-        index = "URFDLB".index(face) * 9 + 3 * row + col
+        local_normal = canonical_from_world @ data.geom_xmat[geom_id].reshape(3, 3)[:, 2]
+        local_position = canonical_from_world @ (data.geom_xpos[geom_id] - center)
+        index = _sticker_cell(local_position, local_normal)
         if result[index] != "?":
             raise ValueError("multiple stickers occupy a canonical facelet")
         result[index] = model.material(model.geom_matid[geom_id]).name.removeprefix("sticker_")

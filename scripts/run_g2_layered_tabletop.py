@@ -26,9 +26,9 @@ from scripts.run_g2_contact_turn import HINGE_NAME, _fixture_tree, _observe_post
 from scripts.run_g2_handoff import HandoffTrial, LEFT_APPROACHES, MIN_CONTACT_N, _solve_wrist
 from scripts.run_g2_supported_turn import RIGHT_TRANSIT_RAD
 from scripts.run_mujoco_scenario import _capture_wrist_views, observe_tabletop
+from scripts.switchable_cube_layer import LAYER_LOCK, SwitchableCubeLayer
 
 
-LAYER_LOCK = "hold_layer_for_grasp"
 TABLETOP_APPROACHES = {
     "lower_front": (LEFT_APPROACHES["lower"][0], 0.0, 0.164),
     "lower_shallow": (LEFT_APPROACHES["lower"][0], 0.2, 0.164),
@@ -634,7 +634,7 @@ class TabletopTurn(LowerLayerHandoff):
             ),
         }
 
-    def _place_cube(self, data, command, move, center_hint):
+    def _place_cube(self, data, command, move, center_hint, *, d_face_up=False):
         model, pickup = self.model, self.pickup
         with mujoco.Renderer(model, width=640, height=480) as renderer:
             views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
@@ -648,10 +648,14 @@ class TabletopTurn(LowerLayerHandoff):
         wrist_offset = rotation.T @ (data.xpos[self.left_base] - center)
         table = pickup.table_geom
         surface = data.geom_xpos[table, 2] + model.geom_size[table, 2]
-        target = np.array([center[0] + 0.02, center[1], surface + 0.0275])
-        # Place on a side face so the support wrist and forearm clear the table.
         heading = np.arctan2(rotation[1, 0], rotation[0, 0])
-        roll, yaw_offset = (-90.0, 0.0) if self.motion else (90.0, -0.8)
+        if d_face_up:
+            roll, yaw_offset, lateral_offset = 180.0, math.radians(150.0), 0.025
+        else:
+            # Place on a side face so the support wrist and forearm clear the table.
+            roll, yaw_offset = (-90.0, 0.0) if self.motion else (90.0, -0.8)
+            lateral_offset = 0.0
+        target = np.array([center[0] + 0.02, center[1] + lateral_offset, surface + 0.0275])
         orientation = (
             Rotation.from_euler("z", heading + yaw_offset).as_matrix()
             @ Rotation.from_euler("x", roll, degrees=True).as_matrix()
@@ -769,9 +773,10 @@ class TabletopTurn(LowerLayerHandoff):
 class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
     """Execute the first supported solver move from the held visual reading."""
 
-    def __init__(self, pickup, *, motion, place, tabletop_facelets):
+    def __init__(self, pickup, *, motion, place, tabletop_facelets, cube_layers=None):
         super().__init__(pickup, motion=motion, place=place)
         self.tabletop_facelets = tabletop_facelets
+        self.cube_layers = cube_layers
 
     def _read_unlocked_cube(self, data, start, advance):
         command = start.copy()
@@ -807,7 +812,23 @@ class VisualTabletopTurn(TabletopTurn, HeldCubeInspection):
             )
         except ValueError as error:
             result["reason"] = str(error)
-        if self.place and result["success"]:
+        if result["success"] and self.cube_layers is not None:
+            change = {"success": False, "next_move": moves[1] if len(moves) > 1 else None}
+            try:
+                if change["next_move"] is None or not change["next_move"].startswith("D"):
+                    raise ValueError("next_face_setup_is_calibrated_for_D")
+                change["placement"] = self._place_cube(data, command, move, None, d_face_up=True)
+                self.cube_layers.select("D", verified_facelets=result["expected_facelets"])
+                # Sample the free cube's selected axis for the simulation report.
+                axis = data.xaxis[self.model.joint(HINGE_NAME).id]
+                change.update(active_face=self.cube_layers.active_face, axis_world=axis.tolist())
+                if axis[2] < 0.98:
+                    raise ValueError("next_face_not_facing_up")
+                change["success"] = True
+            except ValueError as error:
+                change["reason"] = str(error)
+            result["next_face_setup"] = change
+        elif self.place and result["success"]:
             try:
                 result["placement"] = self._place_cube(data, command, move, None)
             except ValueError as error:
@@ -842,7 +863,7 @@ def _check_supplied_facelets(supplied: str, observed: str | None) -> None:
 def run_trial(
     scene: Path, *, preferred_observation: str | None = None, lower_layer: bool = False,
     turn_u: bool = False, turn_u2: bool = False, place_after_turn: bool = False, inspect_held: bool = False,
-    initial_facelets: str | None = None, turn_from_vision: bool = False,
+    initial_facelets: str | None = None, turn_from_vision: bool = False, prepare_next_face: bool = False,
 ) -> dict:
     if sum((turn_u, turn_u2, turn_from_vision)) > 1:
         raise ValueError("choose one turn trial")
@@ -852,6 +873,8 @@ def run_trial(
         raise ValueError("inspection requires its own trial")
     if place_after_turn and not turning:
         raise ValueError("placement requires the contact-turn trial")
+    if prepare_next_face and (not turn_from_vision or place_after_turn):
+        raise ValueError("next-face setup requires --turn-from-vision without final placement")
     if initial_facelets is not None and requested_move is None:
         raise ValueError("initial facelets require the contact-turn trial")
     solution = solve_facelets(initial_facelets) if initial_facelets is not None else None
@@ -863,6 +886,7 @@ def run_trial(
     model = build_layered_tabletop(scene)
     pickup = GraspTrial(model)
     data = mujoco.MjData(model)
+    cube_layers = SwitchableCubeLayer(model, data) if prepare_next_face else None
     data.qpos[:] = pickup.home.qpos
     data.eq_active[pickup.loops] = False
     mujoco.mj_forward(model, data)
@@ -900,6 +924,7 @@ def run_trial(
         if turn_from_vision:
             handoff = VisualTabletopTurn(
                 pickup, motion=motion, place=place_after_turn, tabletop_facelets=tabletop_view.partial_facelets,
+                cube_layers=cube_layers,
             )
         else:
             handoff = HeldCubeInspection(pickup, motion=motion, tabletop_facelets=tabletop_view.partial_facelets)
@@ -909,7 +934,7 @@ def run_trial(
         handoff = HandoffTrial(pickup, preferred_observation, approaches=TABLETOP_APPROACHES)
     handoff_report = pickup.run(plan, servo=True, dynamic_arm=True, data=data, on_hold=handoff.run)
     try:
-        final_facelets = measure_facelets(model, data)
+        final_facelets = cube_layers.facelets() if cube_layers is not None else measure_facelets(model, data)
     except ValueError:
         final_facelets = None
     expected = manifest["facelets_urfdlb"]
@@ -945,6 +970,11 @@ def run_trial(
             placement_succeeded = placement.get("success", False)
             if "reason" in placement:
                 report["reason"] = placement["reason"]
+        if prepare_next_face:
+            setup = turn.get("next_face_setup", {})
+            placement_succeeded = setup.get("success", False)
+            if "reason" in setup:
+                report["reason"] = setup["reason"]
     report.update(
         success=handoff_report["handoff_succeeded"] and turn_succeeded and placement_succeeded and vision_matches
         and final_facelets == expected,
@@ -969,6 +999,10 @@ def main() -> None:
     parser.add_argument("--inspect-held", action="store_true", help="Read another view and verify pose restoration.")
     parser.add_argument("--place-after-turn", action="store_true", help="Put the verified cube down after turning.")
     parser.add_argument(
+        "--prepare-next-face", action="store_true",
+        help="After the visual U, place the cube for a D-layer regrasp and select the passive D hinge.",
+    )
+    parser.add_argument(
         "--initial-facelets",
         help="Use a legal URFDLB state if its first solver move matches the selected turn and wrist images agree.",
     )
@@ -989,6 +1023,7 @@ def main() -> None:
             turn_u=args.turn_u, turn_u2=args.turn_u2, place_after_turn=args.place_after_turn,
             inspect_held=args.inspect_held,
             initial_facelets=args.initial_facelets, turn_from_vision=args.turn_from_vision,
+            prepare_next_face=args.prepare_next_face,
         )
     except ValueError as error:
         parser.error(str(error))

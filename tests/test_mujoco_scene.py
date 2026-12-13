@@ -14,6 +14,7 @@ from scripts.create_mujoco_scene import DEFAULT_CUBE_REGION, create_scene
 from scripts.run_g2_contact_turn import HINGE_NAME, build_fixture, measure_facelets
 from scripts.run_g2_layered_tabletop import LAYER_LOCK, _check_supplied_facelets, build_layered_tabletop, run_trial
 from scripts.run_mujoco_scenario import run_scenario
+from scripts.switchable_cube_layer import SwitchableCubeLayer
 
 
 def _minimal_robot_model(path):
@@ -102,6 +103,61 @@ def test_free_tabletop_cube_can_split_off_each_face(tmp_path, face, normal):
         mujoco.mj_forward(model, data)
         expected = KinematicCube.from_facelets(manifest["facelets_urfdlb"]).apply_move(face + suffix)
         assert measure_facelets(model, data) == expected.facelets
+
+
+def test_layer_switch_preserves_robot_and_sticker_locations_between_turns(tmp_path):
+    robot = tmp_path / "robot.xml"
+    _minimal_robot_model(robot)
+    scene = tmp_path / "scene.xml"
+    manifest = create_scene(
+        robot, scene, mode="stationary_random", seed=41,
+        table_center=(0.9, 0.0, 0.69), cube_region=DEFAULT_CUBE_REGION,
+    )
+    model = build_layered_tabletop(scene)
+    data = mujoco.MjData(model)
+    hinge = model.joint(HINGE_NAME)
+    lock = model.equality(LAYER_LOCK).id
+    cube_address = model.joint("rubiks_cube_free").qposadr[0]
+    cube_geom = model.geom("cube_core_geom").id
+    stickers = [index for index in range(model.ngeom) if model.geom(index).name.startswith("sticker_")]
+    layers = SwitchableCubeLayer(model, data)
+    cube = KinematicCube.from_facelets(manifest["facelets_urfdlb"])
+    data.qpos[0] = 0.14
+    data.qvel[0] = -0.07
+    data.time = 8.5
+    mujoco.mj_forward(model, data)
+    canonical_rotation = data.geom_xmat[cube_geom].reshape(3, 3).copy()
+
+    def colored_positions():
+        return sorted(
+            (int(model.geom_matid[index]), *np.round(data.geom_xpos[index], 6))
+            for index in stickers
+        )
+
+    for move in ("U", "D2", "R'", "B", "L2", "F", "U'"):
+        before_positions = colored_positions()
+        layers.select(move[0], verified_facelets=cube.facelets)
+        assert colored_positions() == before_positions
+        np.testing.assert_allclose(data.qpos[cube_address : cube_address + 3], manifest["cube_initial_position_world_m"], atol=1e-6)
+        np.testing.assert_allclose(data.xaxis[hinge.id], canonical_rotation @ FACE_NORMALS[move[0]], atol=1e-12)
+        assert data.qpos[0] == 0.14 and data.qvel[0] == -0.07 and data.time == 8.5
+        assert data.eq_active[lock] and data.qpos[hinge.qposadr[0]] == 0.0
+        assert layers.facelets() == cube.facelets
+
+        data.eq_active[lock] = False
+        data.qpos[hinge.qposadr[0]] = {"2": -np.pi, "'": np.pi / 2}.get(move[1:], -np.pi / 2)
+        mujoco.mj_forward(model, data)
+        cube.apply_move(move)
+        assert layers.facelets() == cube.facelets
+
+    angle = hinge.qposadr[0]
+    with pytest.raises(ValueError, match="geometry disagrees"):
+        layers.select("D", verified_facelets=manifest["facelets_urfdlb"])
+    assert layers.active_face == "U"
+    data.qpos[angle] = 0.2
+    with pytest.raises(ValueError, match="settle at a quarter-turn"):
+        layers.select("D", verified_facelets=cube.facelets)
+    assert data.qpos[angle] == 0.2 and not data.eq_active[lock]
 
 
 def test_scene_validates_supplied_facelets_before_creating_files(tmp_path):
