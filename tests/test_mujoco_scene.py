@@ -142,13 +142,26 @@ def test_layer_switch_preserves_robot_and_sticker_locations_between_turns(tmp_pa
         np.testing.assert_allclose(data.xaxis[hinge.id], canonical_rotation @ FACE_NORMALS[move[0]], atol=1e-12)
         assert data.qpos[0] == 0.14 and data.qvel[0] == -0.07 and data.time == 8.5
         assert data.eq_active[lock] and data.qpos[hinge.qposadr[0]] == 0.0
+        assert model.eq_data[lock, 0] == -model.qpos0[hinge.qposadr[0]]
         assert layers.facelets() == cube.facelets
 
         data.eq_active[lock] = False
         data.qpos[hinge.qposadr[0]] = {"2": -np.pi, "'": np.pi / 2}.get(move[1:], -np.pi / 2)
         mujoco.mj_forward(model, data)
+        previous = cube.facelets
         cube.apply_move(move)
         assert layers.facelets() == cube.facelets
+        angle = data.qpos[hinge.qposadr[0]]
+        before_lock = colored_positions()
+        with pytest.raises(ValueError, match="geometry disagrees"):
+            layers.lock_at_detent(verified_facelets=previous)
+        assert not data.eq_active[lock]
+        layers.lock_at_detent(verified_facelets=cube.facelets)
+        assert data.eq_active[lock]
+        assert model.eq_data[lock, 0] == angle - model.qpos0[hinge.qposadr[0]]
+        assert data.qpos[hinge.qposadr[0]] == angle
+        assert colored_positions() == before_lock
+        data.eq_active[lock] = False
 
     angle = hinge.qposadr[0]
     with pytest.raises(ValueError, match="geometry disagrees"):

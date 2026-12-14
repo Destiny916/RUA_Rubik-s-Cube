@@ -71,11 +71,8 @@ class SwitchableCubeLayer:
     def facelets(self) -> str:
         return measure_facelets(self.model, self.data, canonical_from_body=_BODY_FRAMES[self._face])
 
-    def select(self, face: str, *, verified_facelets: str) -> None:
-        """Lock the next face after a vision-verified, settled quarter-turn detent."""
-        if face not in _BODY_FRAMES:
-            raise ValueError(f"unsupported passive layer: {face}")
-        data, model = self.data, self.model
+    def _verified_detent(self, verified_facelets: str) -> str:
+        data = self.data
         velocity = data.qvel[self._twist : self._twist + 6]
         angle = float(data.qpos[self._angle])
         if (
@@ -84,12 +81,28 @@ class SwitchableCubeLayer:
             or abs(math.remainder(angle, math.pi / 2)) >= 0.035
             or np.linalg.norm(velocity[:3]) > 0.01 or np.linalg.norm(velocity[3:]) > 0.08
         ):
-            raise ValueError("the cube must settle at a quarter-turn detent before selecting a layer")
+            raise ValueError("the cube must settle at a quarter-turn detent before locking a layer")
 
-        mujoco.mj_kinematics(model, data)
+        mujoco.mj_kinematics(self.model, data)
         measured = self.facelets()
         if not validate_facelets(verified_facelets) or measured != verified_facelets:
             raise ValueError("cube geometry disagrees with the verified turn")
+        return measured
+
+    def lock_at_detent(self, *, verified_facelets: str) -> None:
+        """Lock the verified layer at its measured angle to preserve the grip."""
+        self._verified_detent(verified_facelets)
+        data, model = self.data, self.model
+        model.eq_data[self._lock, 0] = data.qpos[self._angle] - model.qpos0[self._angle]
+        data.eq_active[self._lock] = True
+        mujoco.mj_forward(model, data)
+
+    def select(self, face: str, *, verified_facelets: str) -> None:
+        """Lock the next face after a vision-verified, settled quarter-turn detent."""
+        if face not in _BODY_FRAMES:
+            raise ValueError(f"unsupported passive layer: {face}")
+        measured = self._verified_detent(verified_facelets)
+        data, model = self.data, self.model
 
         # Rebase the rigid cube orientation without changing its world pose.
         old_to_new = _BODY_FRAMES[self._face].T @ _BODY_FRAMES[face]
@@ -102,10 +115,12 @@ class SwitchableCubeLayer:
         data.qpos[quaternion] = np.roll(world_from_new.as_quat(), 1)
         data.qpos[self._angle] = 0.0
         # Free-joint angular velocity is in body coordinates.
-        velocity[3:] = old_to_new.T @ velocity[3:]
+        angular_velocity = data.qvel[self._twist + 3 : self._twist + 6]
+        angular_velocity[:] = old_to_new.T @ angular_velocity
         data.qvel[self._speed] = 0.0
         data.qacc_warmstart[self._twist : self._twist + 6] = 0.0
         data.qacc_warmstart[self._speed] = 0.0
+        model.eq_data[self._lock, 0] = -model.qpos0[self._angle]
         data.eq_active[self._lock] = True
         self._face = face
         mujoco.mj_forward(model, data)
