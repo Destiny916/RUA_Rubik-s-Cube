@@ -486,3 +486,17 @@ Windows 另用合法的单步 `U'` 场景检验完整流程。在线 `gpt-6.2-so
 从已核验的第一个 R 检查点出发，右手先夹稳，再由左手在低 9 mm、俯倾修正 −5° 的位置重新夹持。两手交换支撑及右腕补拍共 12,700 个样本，未触发碰撞和桌面接触。新腕部图像与第一转后已核验的面片一致。重新夹持后的 R 面倾离竖直约 38°，直接规划第二转无法得到完整的腕部轨迹。
 
 右臂退开后，将魔方分段扶正至 (0.74, −0.06, 0.89) m 附近，重新用 RGB-D 确认，再以右爪俯倾 20°、接近距离 0.148 m 执行第二转。双手双指接触覆盖全部 2,800 个旋转样本。松爪后第二转实测 −1.594242 rad，25 格新面片独立确认了此次 R 及累计 R2，累计角度 −3.154257 rad。可复查本机 `crossface_r2_regrasp_targeted_wsl.json` 和 `crossface_r2_after_regrasp_f0.04_h0_up_wsl.json`。桌面正常入口的实验绑定尚未通过，队列仍保留 R2。
+
+### WSL 正常入口连续核验 R2
+
+在线 GPT-6.2-sol 从静止 seed 41 依次调度跟踪、抓取、检查、补拍、U、D2 和 R2。R2 在同一个 MuJoCo 实例上执行。左手先抬高并分段翻转，第一个 R 核验后经右手过渡，左手下移 5 mm 重新夹持，再把 R 面扶正到第二工位。两次转动后分别由 27 格和 25 格新面片确认，松爪后的累计角度为 −3.128850 rad。两次旋转共 5,600/5,600 个采样保持双手双指接触。该技能的 68,170 个采样中没有碰撞或桌面接触。结束时左手持件，队首为 B。
+
+在 WSL 的项目虚拟环境中运行正常入口。模型配置需要 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL=gpt-6.2-sol`。
+
+```bash
+MUJOCO_GL=egl PYTHONPATH=. python -m scripts.run_g2_rua_runtime \
+  /mnt/e/workspace/cache/rua-g2-build/wsl-support-scene.xml \
+  --output /mnt/e/workspace/cache/rua-g2-build/r2_production_gpt62sol_wsl.json
+```
+
+当前标定用于 WSL 静止随机模式、视觉获取初始面片、已核验 D2 的持件状态。B、运动模式的 B2、Windows 的 D2 搬运和真机接入仍待验证。

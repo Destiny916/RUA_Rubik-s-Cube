@@ -318,7 +318,8 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
     assert additional["restored_rotation_error_rad"] <= math.radians(5.0)
     assert not report["success"]
     if scene_name == "scene.xml":
-        assert skills == [*skills[:4], "rotate_face", "rotate_face"]
+        verifies_r2 = sys.platform != "win32" and report["seed"] == 41
+        assert skills[4:] == ["rotate_face"] * (3 if verifies_r2 else 2)
         assert report["steps"][4]["command"]["parameters"] == {"face": "U", "quarter_turns": 1}
         assert report["steps"][4]["execution"]["completed_move"] == "U"
         assert report["evidence"]["turn"]["success"]
@@ -327,7 +328,7 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         assert post["observation_ref"] != report["steps"][2]["observation_ref"]
         assert report["steps"][5]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
         d2 = report["evidence"]["D2_setup"]
-        if sys.platform != "win32" and report["seed"] == 41:
+        if verifies_r2:
             assert d2["success"], d2.get("reason")
             turn = d2["d2"]
             assert all(quarter["verified"] for quarter in turn["quarters"])
@@ -345,8 +346,21 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         if d2["success"]:
             assert report["held"]
             assert report["facelet_status"] == "post_turn_observation_verified"
-            assert report["remaining_moves"][0] == "R2"
+            assert report["remaining_moves"][0] == ("B" if verifies_r2 else "R2")
             assert d2["d2"]["post_turn_vision"]["verified"]
+            if verifies_r2:
+                assert report["steps"][6]["command"]["parameters"] == {"face": "R", "quarter_turns": 2}
+                assert report["steps"][6]["execution"]["completed_move"] == "R2"
+                r2 = report["evidence"]["R2"]
+                assert r2["success"], r2.get("reason")
+                assert abs(r2["angle_rad"] + math.pi) < 0.035
+                assert [quarter["move"] for quarter in r2["quarters"]] == ["R", "R"]
+                assert all(quarter["verified"] for quarter in r2["quarters"])
+                phases = r2["phases"]
+                assert all(not p["collision_pairs"] and not p["table_samples"] for p in phases.values())
+                assert phases["R_handoff_right_overlap"]["four_tip_samples"] == 450
+                assert phases["R_handoff_left_overlap"]["four_tip_samples"] == 450
+                assert sum(p["four_tip_samples"] for name, p in phases.items() if "_spin_" in name) == 5600
         else:
             assert report["status"] == "failed"
             assert report["phase"] == "REOBSERVE_AFTER_ERROR"

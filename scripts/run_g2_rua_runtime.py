@@ -24,6 +24,7 @@ from rubik_state import FACES, SOLVED_FACELETS, validate_facelets
 from scripts.compare_g2_grasp_contact import GraspTrial, _target_pose
 from scripts.g2_d_face_turn import run_d2
 from scripts.g2_d_regrasp import prepare_d_turn
+from scripts.g2_r_face_turn import R2Turn
 from scripts.g2_tabletop_skills import G2TabletopSkills, TurnEvidence, WristFacelets
 from scripts.run_g2_contact_turn import HINGE_NAME, measure_facelets
 from scripts.run_g2_handoff import MIN_CONTACT_N
@@ -109,6 +110,8 @@ class LiveG2Callbacks:
         self.initial_facelets = initial_facelets
         self.cube_layers = SwitchableCubeLayer(model, data) if model is not None and data is not None else None
         self.supported_moves = ("U", "D2") if manifest.get("mode") == "stationary_random" else ("U",)
+        if self.supported_moves == ("U", "D2") and sys.platform != "win32" and initial_facelets is None:
+            self.supported_moves += ("R2",)
         self.turns = {}
         self.inspection_rolls = None
 
@@ -258,6 +261,8 @@ class LiveG2Callbacks:
         before = self.runtime.inferred_facelets
         if move == "D2":
             return self._turn_d2(before)
+        if move == "R2":
+            return self._turn_r2(before)
 
         if self.initial_facelets is not None:
             preparation = self.controller._unlock_layer(self.data, self.command, self.move)
@@ -354,7 +359,26 @@ class LiveG2Callbacks:
             setup["failed_stage"] = setup["stage"]
             return self._failed_d2(setup, str(error))
 
+    def _turn_r2(self, before):
+        d2 = self.evidence.get("D2")
+        if not d2 or not d2["success"]:
+            return TurnEvidence("R2", False, None, "R2_requires_the_verified_D2_hold")
+        hint = d2["d2"]["post_turn_vision"]["center_world_m"]
+        turn = R2Turn(self.controller, self.data, self.command, self.move, self.cube_layers)
+        self.evidence["R2"] = turn.report
+        try:
+            observation = turn.execute(before, hint)
+        except (ValueError, RuntimeError) as error:
+            return self._failed_turn("R2", turn.report, str(error))
+        wrist = WristFacelets(observation, self._reference("post-R2"))
+        result = TurnEvidence("R2", True, wrist)
+        self.turns["R2"] = result
+        return result
+
     def _failed_d2(self, setup, reason):
+        return self._failed_turn("D2", setup, reason)
+
+    def _failed_turn(self, move, setup, reason):
         # A failed placement or regrasp can leave the cube on the table.
         mujoco.mj_forward(self.model, self.data)
         loads, on_table = self.controller._contacts(self.data, set())
@@ -366,7 +390,7 @@ class LiveG2Callbacks:
         else:
             hold_state = "unverified"
         setup.update(reason=reason, hold_state=hold_state)
-        return TurnEvidence("D2", False, None, reason, held=held)
+        return TurnEvidence(move, False, None, reason, held=held)
 
     def _align_d_workcell(self, before, visual_pose):
         controller = self.controller
