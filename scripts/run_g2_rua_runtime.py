@@ -109,11 +109,17 @@ class LiveG2Callbacks:
         self.motion_facelets = None
         self.initial_facelets = initial_facelets
         self.cube_layers = SwitchableCubeLayer(model, data) if model is not None and data is not None else None
-        self.supported_moves = ("U", "D2") if manifest.get("mode") == "stationary_random" else ("U",)
-        if self.supported_moves == ("U", "D2") and sys.platform != "win32" and initial_facelets is None:
-            self.supported_moves += ("R2",)
+        self.turn_handlers = {"U": self._turn_u}
+        if manifest.get("mode") == "stationary_random":
+            self.turn_handlers["D2"] = self._turn_d2
+            if sys.platform != "win32" and initial_facelets is None:
+                self.turn_handlers["R2"] = self._turn_r2
         self.turns = {}
         self.inspection_rolls = None
+
+    @property
+    def supported_moves(self):
+        return tuple(self.turn_handlers)
 
     def track(self):
         captures = []
@@ -256,14 +262,12 @@ class LiveG2Callbacks:
         return self.inspection_rolls.pop()
 
     def turn(self, move):
-        if move not in self.supported_moves or self.runtime is None or self.runtime.inferred_facelets is None:
+        handler = self.turn_handlers.get(move)
+        if handler is None or self.runtime is None or self.runtime.inferred_facelets is None:
             return TurnEvidence(move, False, None, "live_turn_capability_unavailable")
-        before = self.runtime.inferred_facelets
-        if move == "D2":
-            return self._turn_d2(before)
-        if move == "R2":
-            return self._turn_r2(before)
+        return handler(self.runtime.inferred_facelets)
 
+    def _turn_u(self, before):
         if self.initial_facelets is not None:
             preparation = self.controller._unlock_layer(self.data, self.command, self.move)
             self.evidence["supplied_turn_preparation"] = preparation
@@ -292,11 +296,11 @@ class LiveG2Callbacks:
         )
         self.evidence["turn"] = report
         if not report["success"]:
-            return TurnEvidence(move, False, None, report.get("reason") or "physical_U_turn_not_verified")
+            return TurnEvidence("U", False, None, report.get("reason") or "physical_U_turn_not_verified")
         wrist = self._capture("post-turn")
         self.evidence["post_turn_observation"] = asdict(wrist)
-        result = TurnEvidence(move, True, wrist)
-        self.turns[move] = result
+        result = TurnEvidence("U", True, wrist)
+        self.turns["U"] = result
         return result
 
     def _turn_d2(self, before):
@@ -590,8 +594,8 @@ def run_runtime(
 ):
     """Keep one MjData and controller alive across sequential runtime steps.
 
-    Current contact motion is calibrated for a single U. Other turns and
-    model-requested whole-cube reorientation stop with an incomplete report.
+    The live controller binds the contact turns calibrated for the scene.
+    Unbound solver moves stop with an incomplete report.
     A completed report still requires the runtime's solved, released condition.
     """
     if type(max_steps) is not int or max_steps <= 0:

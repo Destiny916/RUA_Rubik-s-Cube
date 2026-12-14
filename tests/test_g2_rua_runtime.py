@@ -211,7 +211,7 @@ def test_d2_callback_uses_the_live_layer_and_propagates_controller_result(
     callbacks = entry.LiveG2Callbacks.__new__(entry.LiveG2Callbacks)
     callbacks.controller = controller
     callbacks.cube_layers = CubeLayers()
-    callbacks.supported_moves = ("U", "D2")
+    callbacks.turn_handlers = {"U": callbacks._turn_u, "D2": callbacks._turn_d2}
     callbacks.runtime = SimpleNamespace(inferred_facelets=before)
     callbacks.model = callbacks.cube_layers.model
     callbacks.data = callbacks.cube_layers.data
