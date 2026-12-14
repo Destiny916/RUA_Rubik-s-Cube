@@ -444,3 +444,11 @@ Windows seed 41 普通入口依次收到 `track_cube_until_stable`、`grasp_and_
 ```
 
 缺失面补拍、planner、runtime 和 G2 adapter 的带场景资源目标测试在 Windows 与 WSL 各通过 97 项，包含一次本机 HTTP 服务验证和两条既有第三方 Pydantic 弃用警告。在线运行仍受 D2 接触路线及后续跨面技能限制。
+
+## 2026-12-14 后续 D2 与 U2 入口边界
+
+Windows 和 WSL 的 standalone U2 场景各通过两次接触 quarter。每次 quarter 有新的腕部 RGB-D 状态核验，最后几何与 U2 预期一致。这一结果使用 `scripts.run_g2_layered_tabletop --turn-u2`，正常 RUA runtime 的 U2 入口仍因持件 handoff/姿态解码失败，或 supplied facelet 与转前 RGB-D 冲突而未执行 U2。scratch 报告在 `E:/workspace/cache/rua-g2-build/u2_runtime_probe_*_report.json`。不能把 isolated U2 结果记作完整 runtime 的 U2 能力。
+
+Windows D2 搬运诊断将 `carry_path_blocked` 定位到左臂 link 5/6/7 与桌面相交。1,500 个目标姿态的离线检查中，标准偏航偏置下没有 IK 解；绝对偏航扩展中 62 个候选通过静态 35 样本路径门控。最稳健三个候选分别有 9.126–10.281 mm 最小裕度。完整动态复跑中，一个候选因工作台 RGB-D facelet 状态冲突停止，一个完成搬运但在 `first_D_hold_lost_right_bilateral_support` 停止，另一个在右腕观测路径失败。报告为 `d2_carry_search_windows.json`、`d2_carry_robust_candidates.json` 和 `d2_carry_robust_candidate_01.json` 至 `_03.json`。
+
+在 WSL midpoint 上，夹闭使未锁定层偏转约 −0.188 rad。将后续转弧按闭夹后的铰链角补偿至目标 detent 后，保存工位检查点上的第二个 D quarter 实测 −1.572115 rad、速度 0.000227 rad/s，左右双指接触各覆盖全部 2800 个旋转采样，且无桌面接触或碰撞。新的右腕 RGB-D 姿态（yaw −90°、elevation 45°、距离 0.18 m）在不使用闭夹前中心提示时读出 16 格并通过精确 D 状态核验。这是已保存 midpoint checkpoint 上的单 quarter 验证。正常桌面 RUA 全程复跑在第二个 D 转的 `spin_7` 仍失去右手双指支撑，solver 仍保留 D2。报告分别为 `d2_postturn_single_view_wsl.json` 与 `d2_full_runtime_feedback_wsl.json`。
