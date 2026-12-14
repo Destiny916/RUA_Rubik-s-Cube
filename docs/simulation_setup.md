@@ -518,3 +518,5 @@ MUJOCO_GL=egl PYTHONPATH=. python -m scripts.run_g2_rua_runtime \
 运动 seed 123 的独立 B 拨转试验使用左手夹持非旋转层，右手调整 B 层夹点。首个 90° 转动在 2,800/2,800 个旋转采样内保持两手双指接触，无碰撞或桌面接触。右手松爪并撤离后，腕部 RGB-D 解码 24 格，核对规范 B 转动后的状态。测得角位移 −1.549851 rad，角速度 0.00001938 rad/s。报告为 `seed123_b_quarter_verified_wsl.json`，检查点为 `seed123_b_quarter_verified_wsl.npz`。试验从准备好的交接检查点开始，第二次 B 转动和正常入口的 B2 验证还在进行。角色化校验和转面映射的回归使用本机仿真资产，WSL 360 项通过，Windows 359 项通过并跳过 WSL 专用 D2 资产项。
 
 后续试验在两手继续闭合的条件下，也用 24 格新 RGB-D 复核首个 B 转动，角位移为 −1.555877 rad。相同夹点连续拨动到 180° 的后半段超出腕部逆运动学工作空间。独立试验中，首步松爪撤离后的左手固定持件在第 168 个 1 ms 采样失去一指接触。保留两手夹持或在松爪前调整支撑仍在测试。
+
+在已验证的 B1 检查点新增并实测 `SwitchableCubeLayer.lock_at_detent(verified_facelets=...)`。它将当前 hinge 坐标作为 equality 目标，维持原魔方世界位姿和两手夹点，不把 hinge 归零。WSL seed 123 检查点的锁定角为 −1.556031 rad。左手松爪 650 个采样、撤退 650 个采样后，右手独立持稳 1,200 个采样，右指接触力分别为 3.399、3.284 N；无碰撞或桌面接触。新腕部 RGB-D 的 24 个面片与 B1 状态一致。报告为 `seed123_b_exact_lock_production_method_wsl.json`。另一个锁定后的左核心重抓候选通过 700 个交接采样及 600 个左手持稳采样，指端力约 5.29 N；延长到 4 秒时在第 898 个采样掉指，尚未满足完整第二季度转动时长。回归覆盖锁定角设置、颜色面片保持和重新 select 时复位到零。Windows 359 passed、1 skipped；WSL 360 passed。
