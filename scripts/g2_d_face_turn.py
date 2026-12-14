@@ -31,6 +31,8 @@ _CAMERA_ORBIT = (((-120.0, 40.0), 0.20), ((-120.0, 25.0), 0.25), ((-105.0, 40.0)
 _TORQUE_NM = 0.5
 _ANGLE_TOLERANCE_RAD = 0.035
 _SETTLED_SPEED_RAD_S = 0.04
+# The right fingertips unload the passive layer as the jaws open.
+_RELEASE_REBOUND_RAD = 0.035
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,10 @@ class _Pinch:
     yaw_degrees: float
 
 
-def run_d2(controller, data, command, advance, cube_layers, before, *, center_hint=None, first_yaw_degrees=10.0) -> dict:
+def run_d2(
+    controller, data, command, advance, cube_layers, before, *,
+    center_hint=None, first_yaw_degrees=10.0, verify_after_release=False,
+) -> dict:
     """Execute D2 while preserving the live state and verifying each D independently.
 
     Arrive with the D layer selected, the left hand holding the lower layers at
@@ -48,11 +53,13 @@ def run_d2(controller, data, command, advance, cube_layers, before, *, center_hi
     The caller's advance callback must enforce both requested support gates
     before each step and return the phase's contact counters.
     Use first_yaw_degrees=0 when the workcell alignment already includes the yaw.
+    With verify_after_release, compensate for closure and rebound and capture
+    the final view after clearing the right hand for the next skill.
     The calibrated contact coefficients stay in effect for the live grip.
     """
     trial = _D2Turn(controller, data, command, advance, cube_layers)
     try:
-        trial.run(before, center_hint, first_yaw_degrees)
+        trial.run(before, center_hint, first_yaw_degrees, verify_after_release)
     except (ValueError, RuntimeError) as error:
         trial.report["reason"] = str(error)
     finally:
@@ -76,7 +83,7 @@ class _D2Turn:
             "phases": {}, "observation_attempts": [],
         }
 
-    def run(self, before, center_hint, first_yaw_degrees):
+    def run(self, before, center_hint, first_yaw_degrees, verify_after_release):
         if self.layers.active_face != "D" or self.layers.data is not self.data:
             raise ValueError("D2 requires the active D layer on the live cube")
         if self.layers.model is not self.model or not validate_facelets(before):
@@ -145,19 +152,49 @@ class _D2Turn:
         second_plan = self._plan_pinch(
             second_center, second_axis, closing, sweep=-1.427, previous_seed=first_plan.path[0],
         )
+        second_start_angle = initial_angle + self.report["quarters"][0]["angle_rad"]
+        if verify_after_release:
+            second_start_angle, second_start_speed = self._hinge_state()
+            if (
+                abs(second_start_angle - initial_angle + math.pi / 2) >= _ANGLE_TOLERANCE_RAD
+                or abs(second_start_speed) >= _SETTLED_SPEED_RAD_S
+            ):
+                raise ValueError("D layer did not settle after the first release")
+            second_view = self.command[self.pickup.arm_qpos].copy()
+            # Synchronize the visual pose and the holding wrist before transit.
+            second_center, second_orientation = self._checked_pose(self._capture(second_center), after_first)
+            left_position = self.data.xpos[self.controller.left_base]
+            left_rotation = self.data.xmat[self.controller.left_base].reshape(3, 3)
+            center_in_wrist = left_rotation.T @ (second_center - left_position)
+            axis_in_wrist = left_rotation.T @ second_orientation[:, 2]
         self.report["pinch_yaw_degrees"].append(second_plan.yaw_degrees)
         self.report["stage"] = "second_turn_transit_and_spin"
         self._move_to_pregrasp("second_D", second_plan)
         for tip in self.controller.tip_index:
             self.model.geom_friction[tip, 0] = 2.5
         self.controller.turn_in_progress = True
-        self._spin("second_D", second_plan)
+        if verify_after_release:
+            self._close_pinch("second_D", second_plan)
+            second_plan, second_center = self._compensate_second_pinch(
+                second_plan, center_in_wrist, axis_in_wrist, second_start_angle,
+            )
+            self._sweep("second_D", second_plan)
+        else:
+            self._spin("second_D", second_plan)
         self.report["stage"] = "second_turn_settle"
         self._arm_phase("second_D_settle", 0.3, second_plan.path[-1], jaw=SERVO_CLOSE_RAD, both=True)
-        final_angle, final_speed = self._hinge_state()
-        initial_second_angle = initial_angle + self.report["quarters"][0]["angle_rad"]
+        if verify_after_release:
+            self.report["stage"] = "second_turn_clear_for_rgbd"
+            self._clear_right_hand(second_plan, second_view, prefix="second_D")
+            target = self.controller._plan_right_observation(
+                self.data, self.command, second_center, (-90.0, 45.0), 0.18,
+            )
+            self._arm_phase("second_D_postturn_camera", 1.4, target)
+            self._arm_phase("second_D_postturn_camera_hold", 0.4, target)
+            second_center = None
         self.report["stage"] = "verify_second_quarter"
-        expected, final_read = self._verify_quarter(after_first, initial_second_angle, second_center)
+        expected, final_read = self._verify_quarter(after_first, second_start_angle, second_center)
+        final_angle, final_speed = self._hinge_state()
 
         # Also check the compound action from the original visual reading.
         if (
@@ -233,24 +270,61 @@ class _D2Turn:
             self._arm_phase(f"{prefix}_transit_{index}", 1.2 if index < 4 else 0.85, angles)
 
     def _spin(self, prefix, pinch):
+        self._close_pinch(prefix, pinch)
+        self._sweep(prefix, pinch)
+
+    def _close_pinch(self, prefix, pinch):
         self._arm_phase(f"{prefix}_approach", 0.85, pinch.path[0])
         self.controller.turn_in_progress = True
         self._arm_phase(f"{prefix}_close", 1.8, pinch.path[0], jaw=SERVO_CLOSE_RAD)
         self._arm_phase(f"{prefix}_hold", 0.4, pinch.path[0], jaw=SERVO_CLOSE_RAD, both=True)
+
+    def _sweep(self, prefix, pinch):
         for index, angles in enumerate(pinch.path[1:], 1):
             self._arm_phase(f"{prefix}_spin_{index}", 0.28, angles, jaw=SERVO_CLOSE_RAD, both=True)
 
-    def _clear_right_hand(self, pinch, view):
-        self._arm_phase("first_D_release", 0.6, pinch.path[-1])
+    def _compensate_second_pinch(self, pinch, center_in_wrist, axis_in_wrist, start_angle):
+        mujoco.mj_forward(self.model, self.data)
+        wrist = self.controller.left_base
+        left_rotation = self.data.xmat[wrist].reshape(3, 3)
+        center = self.data.xpos[wrist] + left_rotation @ center_in_wrist
+        axis = left_rotation @ axis_in_wrist
+        closed_angle, _ = self._hinge_state()
+        target_angle = start_angle - math.pi / 2 - _RELEASE_REBOUND_RAD
+        remaining = target_angle - closed_angle
+        if not -math.pi < remaining < 0.0:
+            raise ValueError("D layer moved outside the expected range during closure")
+        self.report["second_close_compensation"] = {
+            "initial_detent_rad": start_angle,
+            "close_angle_rad": closed_angle,
+            "remaining_sweep_rad": remaining,
+            "target_detent_rad": target_angle,
+            "center_from_left_wrist_m": center.tolist(),
+        }
+
+        right_position = self.data.xpos[self.pickup.base].copy()
+        right_rotation = self.data.xmat[self.pickup.base].reshape(3, 3).copy()
+        path = [self.data.qpos[self.pickup.arm_qpos].copy()]
+        proxy = copy(self.data)
+        for angle in np.linspace(0.0, remaining, 11)[1:]:
+            rotation = Rotation.from_rotvec(axis * angle).as_matrix()
+            path.append(_solve_wrist(
+                self.model, proxy, self.pickup.arm_ids, self.pickup.base,
+                center + rotation @ (right_position - center), rotation @ right_rotation, path[-1],
+            ))
+        return _Pinch(pinch.pregrasp, tuple(path), pinch.yaw_degrees), center
+
+    def _clear_right_hand(self, pinch, view, *, prefix="first_D"):
+        self._arm_phase(f"{prefix}_release", 0.6, pinch.path[-1])
         for index, angles in enumerate(reversed(pinch.path[:-1]), 1):
-            self._arm_phase(f"first_D_retreat_{index}", 0.28, angles)
-        self._arm_phase("first_D_clear", 0.85, pinch.pregrasp)
+            self._arm_phase(f"{prefix}_retreat_{index}", 0.28, angles)
+        self._arm_phase(f"{prefix}_clear", 0.85, pinch.pregrasp)
         route = (_RIGHT_TRANSIT_RAD[-1], *_RIGHT_TRANSIT_RAD[::-1])
         for index, angles in enumerate(route, 1):
             self.controller._check_right_observation_path(self.data, self.command, angles)
-            self._arm_phase(f"first_D_return_clearance_{index}", 1.0, angles)
-        self._arm_phase("first_D_camera_return", 1.4, view)
-        self._arm_phase("first_D_camera_hold", 0.4, view)
+            self._arm_phase(f"{prefix}_return_clearance_{index}", 1.0, angles)
+        self._arm_phase(f"{prefix}_camera_return", 1.4, view)
+        self._arm_phase(f"{prefix}_camera_hold", 0.4, view)
 
     def _observe_second_pose(self, hint):
         observation = self._capture(hint)

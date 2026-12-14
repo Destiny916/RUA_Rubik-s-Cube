@@ -14,6 +14,15 @@ from scripts.run_g2_handoff import _solve_wrist
 from scripts.run_mujoco_scenario import _capture_wrist_views
 
 
+# The tabletop D workcell needs a lower, tilted grip that leaves the D layer free.
+_D_LEFT_WRIST_IN_CUBE_M = np.array([0.0064739568976221115, -0.13879778292895673, -0.07695806406039399])
+_D_LEFT_WRIST_IN_CUBE_ROTATION = np.array([
+    [-0.0032347966909711946, -0.999395515329334, -0.0346141593857406],
+    [0.36538738585076613, -0.03340217683259585, 0.9302560684263156],
+    [-0.9308499311658726, -0.009638387959476304, 0.3652745640282542],
+])
+
+
 def _read_pose(model, data, verified_facelets, renderer, *, center_hint=None):
     mujoco.mj_forward(model, data)
     views, _ = _capture_wrist_views(model, data, renderer, None, data.time)
@@ -196,17 +205,26 @@ def _plan_left_grasps(controller, data, command, pose, seeds):
     proxy.qpos[pickup.cube_qpos : pickup.cube_qpos + 7] = [
         *center, *np.roll(Rotation.from_matrix(cube_rotation).as_quat(), 1),
     ]
-    for depth, drop in offsets:
-        target = center - drop * cube_rotation[:, 2] - depth * approach
+    candidates = [
+        (center - drop * cube_rotation[:, 2] - depth * approach, orientation, (depth, drop))
+        for depth, drop in offsets
+    ]
+    if sys.platform != "win32":
+        candidates.insert(0, (
+            center + cube_rotation @ _D_LEFT_WRIST_IN_CUBE_M,
+            cube_rotation @ _D_LEFT_WRIST_IN_CUBE_ROTATION,
+            (0.142, 0.025),
+        ))
+    for target, target_rotation, geometry in candidates:
         for seed in seeds:
             try:
                 angles = _solve_wrist(
-                    model, proxy, controller.left_arm, controller.left_base, target, orientation, seed,
+                    model, proxy, controller.left_arm, controller.left_base, target, target_rotation, seed,
                 )
             except ValueError:
                 continue
             if controller._left_path_clear(proxy, command[positions], angles):
-                yield angles, (depth, drop)
+                yield angles, geometry
 
 
 def _handoff(controller, data, command, move, pose, torque, seeds, phases):

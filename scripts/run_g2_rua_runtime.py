@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections import Counter
 from copy import copy
 from dataclasses import asdict
@@ -323,6 +324,7 @@ class LiveG2Callbacks:
             setup["d2"] = run_d2(
                 controller, self.data, self.command, self.move, self.cube_layers, before,
                 center_hint=setup["workcell_alignment"]["center_world_m"], first_yaw_degrees=0.0,
+                verify_after_release=True,
             )
             if not setup["d2"]["success"]:
                 setup["failed_stage"] = setup["d2"].get("stage")
@@ -388,6 +390,8 @@ class LiveG2Callbacks:
             (0.72, -0.08, 0.86, -5.0, 0.0),
             (0.68, -0.06, 0.84, 0.0, 5.0),
         )
+        if sys.platform != "win32":
+            candidates = ((0.70, -0.04, 0.875, 0.0, 0.0), *candidates)
         candidate_failures = []
         selected = None
         for x, y, z, yaw, tilt in candidates:

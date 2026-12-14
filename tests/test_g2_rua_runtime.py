@@ -307,6 +307,21 @@ def test_live_simulator_runtime_follows_visual_evidence(scene_name):
         assert post["observation_ref"] != report["steps"][2]["observation_ref"]
         assert report["steps"][5]["command"]["parameters"] == {"face": "D", "quarter_turns": 2}
         d2 = report["evidence"]["D2_setup"]
+        if sys.platform != "win32" and report["seed"] == 41:
+            assert d2["success"], d2.get("reason")
+            turn = d2["d2"]
+            assert all(quarter["verified"] for quarter in turn["quarters"])
+            assert len(turn["quarters"]) == 2
+            assert abs(turn["angle_rad"] + math.pi) < 0.035
+            phases = turn["phases"]
+            assert "second_D_release" in phases
+            assert "second_D_postturn_camera_hold" in phases
+            for name, phase in phases.items():
+                assert phase["left_bilateral_samples"] == phase["samples"]
+                assert not phase["table_samples"]
+                assert not phase["collision_pairs"]
+                if "_spin_" in name:
+                    assert phase["right_bilateral_samples"] == phase["samples"] == 280
         if d2["success"]:
             assert report["held"]
             assert report["facelet_status"] == "post_turn_observation_verified"

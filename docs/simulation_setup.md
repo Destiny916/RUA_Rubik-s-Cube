@@ -452,3 +452,19 @@ Windows 和 WSL 的 standalone U2 场景各通过两次接触 quarter。每次 q
 Windows D2 搬运诊断将 `carry_path_blocked` 定位到左臂 link 5/6/7 与桌面相交。1,500 个目标姿态的离线检查中，标准偏航偏置下没有 IK 解；绝对偏航扩展中 62 个候选通过静态 35 样本路径门控。最稳健三个候选分别有 9.126–10.281 mm 最小裕度。完整动态复跑中，一个候选因工作台 RGB-D facelet 状态冲突停止，一个完成搬运但在 `first_D_hold_lost_right_bilateral_support` 停止，另一个在右腕观测路径失败。报告为 `d2_carry_search_windows.json`、`d2_carry_robust_candidates.json` 和 `d2_carry_robust_candidate_01.json` 至 `_03.json`。
 
 在 WSL midpoint 上，夹闭使未锁定层偏转约 −0.188 rad。将后续转弧按闭夹后的铰链角补偿至目标 detent 后，保存工位检查点上的第二个 D quarter 实测 −1.572115 rad、速度 0.000227 rad/s，左右双指接触各覆盖全部 2800 个旋转采样，且无桌面接触或碰撞。新的右腕 RGB-D 姿态（yaw −90°、elevation 45°、距离 0.18 m）在不使用闭夹前中心提示时读出 16 格并通过精确 D 状态核验。这是已保存 midpoint checkpoint 上的单 quarter 验证。正常桌面 RUA 全程复跑在第二个 D 转的 `spin_7` 仍失去右手双指支撑，solver 仍保留 D2。报告分别为 `d2_postturn_single_view_wsl.json` 与 `d2_full_runtime_feedback_wsl.json`。
+
+## WSL 正常桌面入口的 D2 验证
+
+静止 seed 41 从桌面开始运行，同一个 MuJoCo 实例完成观察、抓取、U、D 面朝上放置、重抓和 D2。工位高度为 0.875 m。第二次夹取把夹爪移动前的 RGB-D 魔方位姿变换到左腕坐标，并用闭夹后的左腕位姿更新旋转轴。第二段基准取自第一段松爪后的稳定角度。闭夹引起的转层位移和松爪时约 0.036 rad 的回摆计入后续轨迹。
+
+两段分别通过 17 格和 16 格新腕部 RGB-D 贴纸验证。累计转角为 −3.134318 rad，右手松开后的铰链速度为约 −0.000044 rad/s。转面控制器全程 46,500/46,500 样本保持左手双指支撑，两段旋转共 5,600/5,600 样本保持右手双指接触，桌面接触及碰撞均为零。求解队列前移到 `R2 B D' R …`，左手继续持件。
+
+相同 WSL 场景已在线复跑 `gpt-6.2-sol`。模型依次调用跟踪、抓取、读面、缺失面补拍、U 和 D2，最终同样停在 R2。在线报告为 `cache/rua-g2-build/d2_production_gpt62sol_wsl.json`。
+
+WSL 复现命令如下。完整任务因下一步 R2 尚无控制绑定而返回 `incomplete`，D2 通过记录见输出的 `evidence.D2_setup`。
+
+```bash
+MUJOCO_GL=egl PYTHONPATH=. python -m scripts.run_g2_rua_runtime \
+  /mnt/e/workspace/cache/rua-g2-build/wsl-support-scene.xml \
+  --scripted-planner --output /mnt/e/workspace/cache/rua-g2-build/d2_production_wsl.json
+```
