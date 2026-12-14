@@ -72,6 +72,8 @@ class LowerLayerHandoff(HandoffTrial):
         if motion:
             self.observation_waypoints = MOTION_VIEW_WAYPOINTS_M
         self.layer = self.model.geom("layer_contact").id
+        self.support_hand = "left"
+        self.arm_geoms = {"left": self.left_geoms, "right": self.right_geoms}
         torso = {
             self.model.geom(name).id for name in (
                 "body_link2_collision", "body_link3_collision", "body_link5_collision", "head_link3_collision"
@@ -124,10 +126,11 @@ class LowerLayerHandoff(HandoffTrial):
 
     def _contacts(self, data, collisions):
         force, table = super()._contacts(data, collisions)
+        support_geoms = self.arm_geoms[self.support_hand]
         for index in range(data.ncon):
             pair = set(map(int, data.contact[index].geom))
-            if self.layer in pair and pair & self.left_geoms:
-                collisions.add("left_arm_touches_rotating_layer")
+            if self.layer in pair and pair & support_geoms:
+                collisions.add(f"{self.support_hand}_arm_touches_rotating_layer")
         for arm, body in self.torso_pairs:
             if mujoco.mj_geomDistance(self.model, data, arm, body, 0.01, None) < -0.0001:
                 collisions.add("/".join((self.model.geom(arm).name, self.model.geom(body).name)))
@@ -663,16 +666,20 @@ class TabletopTurn(LowerLayerHandoff):
         self.initial_facelets = initial_facelets
         self.half_turn = half_turn
         self.right_tips = {geom for geom, index in self.tip_index.items() if index >= 2}
+        self.left_tips = self.tip_index.keys() - self.right_tips
         self.turn_in_progress = False
 
     def _contacts(self, data, collisions):
         force, table = super()._contacts(data, collisions)
         if self.turn_in_progress:
+            turn_hand = "right" if self.support_hand == "left" else "left"
+            turn_geoms = self.arm_geoms[turn_hand]
+            turn_tips = self.right_tips if turn_hand == "right" else self.left_tips
             for index in range(data.ncon):
                 pair = set(map(int, data.contact[index].geom))
-                if pair & self.right_geoms and (
+                if pair & turn_geoms and (
                     self.pickup.cube_geom in pair
-                    or (self.layer in pair and not pair & self.right_tips)
+                    or (self.layer in pair and not pair & turn_tips)
                 ):
                     collisions.add("/".join(sorted(self.model.geom(geom).name for geom in pair)))
         return force, table

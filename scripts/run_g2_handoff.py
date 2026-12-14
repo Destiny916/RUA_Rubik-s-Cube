@@ -161,7 +161,9 @@ class HandoffTrial:
         peak_force = 0.0
         collisions = set()
         min_height = float("inf")
-        max_slip = 0.0
+        # Measure against each wrist so either hand can provide core support.
+        wrists = [self.left_base, pickup.base]
+        max_slip = np.zeros(2)
         for step in range(1, samples + 1):
             progress = step / samples
             target = command + (goal - command) * (progress * progress * (3.0 - 2.0 * progress))
@@ -188,12 +190,13 @@ class HandoffTrial:
             unsupported_samples += bool(not supported)
             peak_force = max(peak_force, float(force.max()))
             min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
-            relative = data.xmat[self.left_base].reshape(3, 3).T @ (
-                data.xpos[self.cube_body] - data.xpos[self.left_base]
+            relative = np.einsum(
+                "wji,wj->wi", data.xmat[wrists].reshape(2, 3, 3),
+                data.xpos[self.cube_body] - data.xpos[wrists],
             )
             if step == 1:
                 first_relative = relative
-            max_slip = max(max_slip, float(np.linalg.norm(relative - first_relative)))
+            max_slip = np.maximum(max_slip, np.linalg.norm(relative - first_relative, axis=1))
             if collisions or (table and not allow_table_support) or not supported:
                 break
             mujoco.mj_step(model, data)
@@ -211,7 +214,8 @@ class HandoffTrial:
             "min_cube_height_world_m": min_height,
             "final_cube_position_world_m": data.qpos[pickup.cube_qpos : pickup.cube_qpos + 3].tolist(),
             "peak_fingertip_normal_force_n": peak_force,
-            "max_cube_displacement_in_left_wrist_m": max_slip,
+            "max_cube_displacement_in_left_wrist_m": float(max_slip[0]),
+            "max_cube_displacement_in_right_wrist_m": float(max_slip[1]),
             "collision_pairs": sorted(collisions),
         }
         reason = None
