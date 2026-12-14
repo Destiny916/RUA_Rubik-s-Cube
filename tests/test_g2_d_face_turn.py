@@ -56,6 +56,39 @@ def test_turn_contacts_respect_the_hands_roles(support_hand, touching_geom, cube
     assert collisions == expected
 
 
+def test_contact_phase_detects_support_loss_after_last_step(monkeypatch):
+    model = mujoco.MjModel.from_xml_string("""
+        <mujoco>
+          <option timestep=".001" />
+          <worldbody>
+            <body><joint name="jaw" /><geom size=".01" /></body>
+          </worldbody>
+          <actuator><position joint="jaw" /></actuator>
+        </mujoco>
+    """)
+    data = mujoco.MjData(model)
+    controller = HandoffTrial.__new__(HandoffTrial)
+    controller.model = model
+    controller.pickup = SimpleNamespace(base=1, master_qpos=0, master_dof=0, cube_qpos=0)
+    controller.left_base = 0
+    controller.cube_body = 1
+    monkeypatch.setattr(
+        controller, "_contacts",
+        lambda state, collisions: (np.array([1., 1., 1., float(state.time == 0.)]), False),
+    )
+    indices = np.array([0])
+    _, evidence, reason = controller._advance_phase(
+        data, data.qpos.copy(), "overlap", .001, data.qpos.copy(),
+        (indices, indices, indices), require_left=True, require_right=True,
+    )
+
+    assert reason == "overlap_lost_right_bilateral_support"
+    assert evidence["samples"] == 1
+    assert evidence["end_tip_loads_n"] == [1., 1., 1., 0.]
+    assert evidence["end_right_bilateral"] is False
+    assert evidence["end_support_verified"] is False
+
+
 def test_d2_from_prepared_g2_workcell():
     """Exercise both D turns with live RGB-D and contact on the prepared scene."""
     asset_dir = os.environ.get("RUA_G2_D2_TEST_ASSETS")

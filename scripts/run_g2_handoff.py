@@ -157,6 +157,8 @@ class HandoffTrial:
         model, pickup = self.model, self.pickup
         actuators, actuator_qpos, actuator_dofs = servo
         samples = round(duration / model.opt.timestep)
+        if samples < 1:
+            raise ValueError("contact phase must span at least one integration step")
         both_hands = left_only = left_samples = right_samples = table_samples = unsupported_samples = 0
         peak_force = 0.0
         collisions = set()
@@ -164,6 +166,14 @@ class HandoffTrial:
         # Measure against each wrist so either hand can provide core support.
         wrists = [self.left_base, pickup.base]
         max_slip = np.zeros(2)
+
+        def support(force, table):
+            left = bool(np.all(force[:2] > MIN_CONTACT_N))
+            right = bool(np.all(force[2:] > MIN_CONTACT_N))
+            if require_left or require_right:
+                return left, right, (left or not require_left) and (right or not require_right)
+            return left, right, left or right or (allow_table_support and table)
+
         for step in range(1, samples + 1):
             progress = step / samples
             target = command + (goal - command) * (progress * progress * (3.0 - 2.0 * progress))
@@ -176,17 +186,12 @@ class HandoffTrial:
             )
             mujoco.mj_forward(model, data)
             force, table = self._contacts(data, collisions)
-            left = np.all(force[:2] > MIN_CONTACT_N)
-            right = np.all(force[2:] > MIN_CONTACT_N)
-            left_samples += bool(left)
-            right_samples += bool(right)
-            both_hands += bool(left and right)
+            left, right, supported = support(force, table)
+            left_samples += left
+            right_samples += right
+            both_hands += left and right
             left_only += bool(left and np.all(force[2:] <= MIN_CONTACT_N))
             table_samples += table
-            if require_left or require_right:
-                supported = (left or not require_left) and (right or not require_right)
-            else:
-                supported = left or right or (allow_table_support and table)
             unsupported_samples += bool(not supported)
             peak_force = max(peak_force, float(force.max()))
             min_height = min(min_height, float(data.xpos[self.cube_body, 2]))
@@ -202,6 +207,12 @@ class HandoffTrial:
             mujoco.mj_step(model, data)
             if data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number:
                 raise RuntimeError(f"invalid simulation acceleration in {label}")
+        else:
+            # Evaluate the endpoint without changing the next phase's servo state.
+            endpoint = copy(data)
+            mujoco.mj_forward(model, endpoint)
+            force, table = self._contacts(endpoint, collisions)
+            left, right, supported = support(force, table)
         next_command = goal if step == samples else target
         evidence = {
             "samples": step,
@@ -217,11 +228,16 @@ class HandoffTrial:
             "max_cube_displacement_in_left_wrist_m": float(max_slip[0]),
             "max_cube_displacement_in_right_wrist_m": float(max_slip[1]),
             "collision_pairs": sorted(collisions),
+            "end_tip_loads_n": force.tolist(),
+            "end_table_contact": bool(table),
+            "end_left_bilateral": left,
+            "end_right_bilateral": right,
+            "end_support_verified": bool(supported),
         }
         reason = None
-        if collisions or (table_samples and not allow_table_support):
+        if collisions or (table and not allow_table_support):
             reason = f"{label}_collision_or_table_contact"
-        elif unsupported_samples:
+        elif not supported:
             if require_right and not right:
                 reason = f"{label}_lost_right_bilateral_support"
             else:
