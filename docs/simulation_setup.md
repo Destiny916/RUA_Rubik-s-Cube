@@ -468,3 +468,9 @@ MUJOCO_GL=egl PYTHONPATH=. python -m scripts.run_g2_rua_runtime \
   /mnt/e/workspace/cache/rua-g2-build/wsl-support-scene.xml \
   --scripted-planner --output /mnt/e/workspace/cache/rua-g2-build/d2_production_wsl.json
 ```
+
+## 单步复原与跨面测试
+
+Windows 另用合法的单步 `U'` 场景检验完整流程。在线 `gpt-6.2-sol` 从找稳、抓取、执行 U 到放下和结束共调用五项技能。运行提供合法初始面片状态，执行前仍用新腕部图像核对。转角 −1.582667 rad，转后 18 格新 RGB-D 面片符合复原状态，松爪过程 700/700 样本保持桌面支撑，最终为 `COMPLETE`、`held=false`、空求解队列。该场景在位置约 (0.805, −0.075, 0.753) m、偏航 +90°，采用 −0.30 rad 的实验右爪闭合目标。报告位于 `cache/rua-g2-build/uprime_contact_c-0.3_f-1_t1_gpt62sol.json`。该闭合目标目前仅在这组 Windows 场景中复现。
+
+静止 seed 41 的 R2 路径诊断使用正常桌面入口刚核验 D2 的持件状态。右腕停在转后观察位时，576 个 R 面朝上目标中 260 个被携带路径门控拒绝，316 个超出所测腕部工作空间。清开右腕后复查同一组目标，仍无可执行路径。运动后停止 seed 123 的 B2 路径诊断分别预检了 960 个 B 面朝上放置候选、720 个右手换持候选，均在逆运动学或静态净空检查退出。这两组随机场景的跨面操作仍需验证。报告位于 `crossface_r2_entry_carry_wsl.json`、`crossface_b_staged_placement_wsl.json` 和 `crossface_b_handoff_wsl.json`。
