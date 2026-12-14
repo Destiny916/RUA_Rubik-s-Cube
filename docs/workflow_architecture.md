@@ -6,7 +6,7 @@
 
 **目标实现仓库：** `https://github.com/Destiny916/RUA_Rubik-s-Cube.git`
 
-**当前状态**。Windows 与 WSL 均已接通 G2 MuJoCo 的腕部 RGB-D、追踪、抓取、五面推理和单技能调度。静止 seed 41 的 RUA 流程通过首步 U，并会尝试后续 D2 准备、工位对齐和接触执行。WSL 在新 RGB-D 核对工位后通过四段右臂过渡，但 D 面首次接近因桌面接触或碰撞门控失败，未执行 D quarter，求解队列保留 D2 并进入恢复。Windows 当前尝试在 D 工位对齐的持件路径检查失败。独立准备工位上的 D2 已在 WSL 完成两次接触转动与逐次 RGB-D 验证。动态 seed 123 仍停在 B2 技能前。复现命令与试验边界见 [仿真验证记录](simulation_setup.md)。
+**当前状态**。Windows 与 WSL 的 G2 MuJoCo 入口已接通双腕 RGB-D、追踪、抓取、五面读取与按需补拍、确定性求解和在线单技能调度。静止 seed 41 在 WSL 完成连续 U、D2、R2，后续队列首步为 B。运动后停止 seed 123 已在线调度到 B2，试验入口验证右手交接、B 面朝上和左手夹持非旋转层，B2 的完整转动与复核仍在验证。复现与试验范围见 [仿真验证记录](simulation_setup.md)。
 
 ## 已验证能力与当前边界
 
@@ -26,7 +26,7 @@
 - `--turn-from-vision` 在静止 seed 41 从腕部读数生成解法并执行首步 U，两端通过转后核验与可选的放置。`scripts.run_g2_rua_runtime` 在动态 seed 123 合并时序与持件读数到 52 格，完整读取五面并唯一补全 L 面。
 - 当前机器尚未接入实体 G2 控制器及腕部深度流。EVA 模拟传输回环、脚本化技能调度和在线 `gpt-6.2-sol` 单技能仿真调用已有测试。
 
-下文的请求、结果循环与技能清单描述目标架构。`scripts.run_g2_rua_runtime` 已绑定 MuJoCo 执行器，在线 GPT-6.2-sol 已调度到首步 U 验证及 D2 尝试，完整跨面求解和实体 G2 接入待验。
+下文描述请求、结果循环与技能接口。`scripts.run_g2_rua_runtime` 已绑定 MuJoCo 执行器，完整跨面求解与实体 G2 接入待验。
 
 ## 场景和启动模式
 
@@ -71,7 +71,7 @@
 
 ## LLM 与 RUA 的请求和结果循环
 
-`rua_planner.py` 提供使用 OpenAI-compatible endpoint 和默认模型 `gpt-6.2-sol` 的受限 planner。当前主机已配置用户环境变量并在普通 MuJoCo 入口完成在线单技能调用。提示词包含当前可用技能的参数 JSON schema。`rua_runtime.py` 每步传入当前阶段允许技能和结构化 observation，并将 solver 首步作为 `expected_cube_move`。对 rotate_face 结果，还要核对执行 postcondition、完成的准确 move 和 RGB-D partial facelet 观察与预测逻辑状态一致，才推进求解队列。相机采集与变换、稳定目标和抓取前置检查、真实 RUA skill executor、低层策略/控制器调用、物理状态回读仍待接入。LLM 不直接生成关节角或高速控制量。
+`rua_planner.py` 提供使用 OpenAI-compatible endpoint 和默认模型 `gpt-6.2-sol` 的受限 planner。当前主机已配置用户环境变量并在普通 MuJoCo 入口完成在线单技能调用。提示词包含当前可用技能的参数 JSON schema。`rua_runtime.py` 每步传入当前阶段允许技能和结构化 observation，并将 solver 首步作为 `expected_cube_move`。对 rotate_face 结果，还要核对执行 postcondition、完成的准确 move 和 RGB-D partial facelet 观察与预测逻辑状态一致，才推进求解队列。MuJoCo 执行器提供相机采集和世界坐标变换、静止与抓取许可、腕部逆运动学执行和接触状态检查。实体 G2 的相机标定与控制接口待验。LLM 不直接生成关节角或高速控制量。
 
 ```text
 用户任务与场景模式
