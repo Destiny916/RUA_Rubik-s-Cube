@@ -171,7 +171,8 @@ class LiveG2Callbacks:
         if self.advance is None or self.command is None:
             raise ValueError("live_controller_is_not_held")
         try:
-            report = self.advance(label, duration, goal, **kwargs)
+            # The controller retains the target as its next interpolation origin.
+            report = self.advance(label, duration, goal.copy(), **kwargs)
         except ValueError as error:
             self.evidence.setdefault("controller_phase_failures", []).append({
                 "phase": label, "reason": str(error),

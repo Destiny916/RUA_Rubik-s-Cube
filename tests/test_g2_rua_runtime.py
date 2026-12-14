@@ -16,6 +16,26 @@ from scripts import run_g2_rua_runtime as entry
 from scripts.g2_tabletop_skills import WristFacelets
 
 
+def test_live_move_keeps_the_previous_goal_when_the_caller_reuses_its_buffer():
+    callbacks = entry.LiveG2Callbacks(None, None, {}, None)
+    callbacks.command = np.zeros(2)
+    retained_goal = callbacks.command
+    starts = []
+
+    def advance(label, duration, goal):
+        nonlocal retained_goal
+        starts.append(retained_goal.copy())
+        retained_goal = goal
+        return {}
+
+    callbacks.advance = advance
+    target = np.array([0.4, -0.65])
+    callbacks.move("left_approach", 1.1, target)
+    target[1] = -0.25
+    callbacks.move("left_close", 1.0, target)
+    np.testing.assert_array_equal(starts[1], [0.4, -0.65])
+
+
 def test_live_credentials_are_checked_before_scene_or_motion(monkeypatch, tmp_path):
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.delenv("LLM_API_KEY", raising=False)
